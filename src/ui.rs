@@ -1,0 +1,1289 @@
+use crate::proto::{Card, ClientMsg, Paint, ScreenRow, ServerMsg};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+use crossterm::execute;
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph};
+use ratatui::Terminal;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::time::Duration;
+
+struct View {
+    cards: Vec<Card>,
+    sidebar_visible: bool,
+    sidebar_width: u16,
+    focused: u64,
+    rows: Vec<Vec<Paint>>,
+    help: bool,
+    cursor: [u16; 2],
+    hide_cursor: bool,
+    mouse: bool,
+    scroll: u16,
+    side: u16,
+    ready: bool,
+    raw: Vec<u8>,
+    prefix: bool,
+    dragging: bool,
+    selecting: Option<((u16, u16), (u16, u16), bool)>,
+    selection: Option<(u16, u16, u16, u16)>,
+    debug_mouse: String,
+    renaming: bool,
+    rename_buf: String,
+    new_tab: bool,
+    menu: Option<(u64, u16, u16, u16)>,
+    menu_hover: u8,
+}
+
+impl View {
+    fn new() -> Self {
+        Self {
+            cards: Vec::new(),
+            sidebar_visible: true,
+            sidebar_width: 32,
+            focused: 0,
+            rows: Vec::new(),
+            cursor: [0, 0],
+            hide_cursor: false,
+            mouse: false,
+            scroll: 0,
+            side: 0,
+            ready: false,
+            help: false,
+            raw: Vec::new(),
+            prefix: false,
+            dragging: false,
+            selecting: None,
+            selection: None,
+            debug_mouse: String::new(),
+            renaming: false,
+            rename_buf: String::new(),
+            new_tab: false,
+            menu: None,
+            menu_hover: 0,
+        }
+    }
+}
+
+pub fn run(mut sock: std::os::unix::net::UnixStream) -> Result<(), String> {
+    sock.set_nonblocking(true).map_err(|e| e.to_string())?;
+    enable_raw_mode().map_err(|e| e.to_string())?;
+    let mut stdout = std::io::stdout();
+    execute!(stdout, EnterAlternateScreen).map_err(|e| e.to_string())?;
+    // 1000/1002/1006 report clicks and drags. 1003 is any-event tracking and hides the pointer.
+    write!(stdout, "\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1003l\x1b[?2004h").map_err(|e| e.to_string())?;
+    stdout.flush().map_err(|e| e.to_string())?;
+    let backend = ratatui::backend::CrosstermBackend::new(stdout);
+    let mut term = Terminal::new(backend).map_err(|e| e.to_string())?;
+    let mut view = View::new();
+    let ready_at = std::time::Instant::now();
+    while !view.ready && ready_at.elapsed() < Duration::from_millis(500) {
+        read_sock(&mut sock, &mut view);
+        if !view.ready {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    // The first size report is often the outer terminal's default, not the real window.
+    for delay in [0, 80, 200] {
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        let _ = term.autoresize();
+        send_resize(&mut sock, &term, &view)?;
+    }
+
+    let mut quit = false;
+    let mut pending = Vec::new();
+    let mut size = (0u16, 0u16);
+    let mut stall = 0u8;
+    set_nonblocking(std::io::stdin().as_raw_fd());
+    while !quit {
+        read_sock(&mut sock, &mut view);
+        term.draw(|f| draw(f, &mut view)).ok();
+        let motion = if view.menu.is_some() { "\x1b[?1003h" } else { "" };
+        let _ = write!(term.backend_mut(), "\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h{motion}");
+        let _ = term.backend_mut().flush();
+        let now = term_size();
+        if now != size && now.0 > 0 {
+            size = now;
+            send(&mut sock, &ClientMsg::Resize { cols: pane_cols(size.0, view.sidebar_visible, view.sidebar_width), rows: size.1 })?;
+        }
+        let mut buf = [0u8; 1024];
+        let before = pending.len();
+        match std::io::stdin().read(&mut buf) {
+            Ok(0) => quit = true,
+            Ok(n) => pending.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => quit = true,
+        }
+        stall = if pending.len() == before { stall.saturating_add(1) } else { 0 };
+        quit |= take_input(&mut sock, &mut term, &mut view, &mut pending, stall)?;
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    send(&mut sock, &ClientMsg::Detach).ok();
+    restore(term)
+}
+
+fn on_mouse(
+    sock: &mut std::os::unix::net::UnixStream,
+    term: &mut Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    view: &mut View,
+    m: crossterm::event::MouseEvent,
+) -> Result<(), String> {
+                    let cols = term.size().map(|s| s.width).unwrap_or(0);
+                    let side = drawn_sidebar(view.sidebar_visible, view.sidebar_width, cols);
+                    let on_split = side > 0 && m.column + 1 == side;
+                    let on_sidebar = side > 0 && m.column < side.saturating_sub(1);
+                    if on_sidebar {
+                        view.selecting = None;
+                        view.selection = None;
+                    }
+                    if view.menu.is_some() {
+                        if let Some((_, x, y, width)) = view.menu {
+                            if let Some((_, item)) = menu_hit(0, x, y, width, m.column, m.row) {
+                                view.menu_hover = item;
+                            }
+                        }
+                    }
+                    if view.menu.is_some() && matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+                        let hit = view.menu.and_then(|(id, x, y, width)| menu_hit(id, x, y, width, m.column, m.row));
+                        view.menu = None;
+                        if let Some((id, item)) = hit {
+                            send(sock, &ClientMsg::Focus { id })?;
+                            if item == 0 {
+                                view.renaming = true;
+                                view.rename_buf.clear();
+                            } else {
+                                send(sock, &ClientMsg::Close)?;
+                            }
+                            return Ok(());
+                        }
+                    }
+                    match m.kind {
+                        MouseEventKind::Down(MouseButton::Right) if on_sidebar => {
+                            if let Some(card) = card_at(view, m.row) {
+                                let cols = term.size().map(|s| s.width).unwrap_or(80);
+                                let rows = term.size().map(|s| s.height).unwrap_or(24);
+                                view.menu_hover = 0;
+                                let width = side.saturating_sub(1).clamp(8, 24);
+                                view.menu = Some((card, 0, m.row.min(rows.saturating_sub(2)), width));
+                            } else {
+                                view.menu = None;
+                            }
+                        }
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if on_sidebar => {
+                            let height = term.size().map(|s| s.height).unwrap_or(24);
+                            let max = max_scroll(view.cards.len(), height);
+                            view.scroll = if matches!(m.kind, MouseEventKind::ScrollUp) {
+                                view.scroll.saturating_sub(1)
+                            } else {
+                                view.scroll.saturating_add(1).min(max)
+                            };
+                        }
+                        MouseEventKind::Down(MouseButton::Left) if on_sidebar && !view.dragging => {
+                            view.dragging = false;
+                            if m.row == 0 {
+                                view.sidebar_visible = false;
+                                send(sock, &ClientMsg::Sidebar { visible: false, width: view.sidebar_width })?;
+                                send_resize(sock, term, view)?;
+                            } else if term.size().is_ok_and(|s| s.height > 1 && m.row + 1 == s.height) {
+                                view.help = !view.help;
+                            } else if let Some(card) = card_at(view, m.row) {
+                                send(sock, &ClientMsg::Focus { id: card })?;
+                            }
+                        }
+                        MouseEventKind::Down(MouseButton::Left) if on_split => view.dragging = true,
+                        MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Moved if view.dragging => {
+                            let cols = term.size().map(|s| s.width).unwrap_or(80);
+                            let width = (m.column + 1).clamp(16, cols.saturating_sub(20).max(16));
+                            if width != view.sidebar_width {
+                                view.sidebar_width = width;
+                                send(sock, &ClientMsg::Sidebar { visible: true, width })?;
+                                send_resize(sock, term, view)?;
+                            }
+                        }
+                        MouseEventKind::Up(MouseButton::Left) if view.dragging => view.dragging = false,
+                        kind if view.mouse
+                            && !m.modifiers.contains(KeyModifiers::SHIFT)
+                            && pane_pos(m.column, m.row, view).is_some() =>
+                        {
+                            if let Some((col, row)) = pane_pos(m.column, m.row, view) {
+                                view.selection = None;
+                                let report = match kind {
+                                    MouseEventKind::Down(MouseButton::Left) => {
+                                        Some(mouse_report(0, col, row, false))
+                                    }
+                                    MouseEventKind::Drag(MouseButton::Left) => {
+                                        Some(mouse_report(32, col, row, false))
+                                    }
+                                    MouseEventKind::Up(MouseButton::Left) => {
+                                        Some(mouse_report(0, col, row, true))
+                                    }
+                                    MouseEventKind::ScrollUp => Some(mouse_report(64, col, row, false)),
+                                    MouseEventKind::ScrollDown => Some(mouse_report(65, col, row, false)),
+                                    _ => None,
+                                };
+                                if let Some(data) = report {
+                                    send(sock, &ClientMsg::Input { data })?;
+                                }
+                            }
+                        }
+                        MouseEventKind::Down(MouseButton::Left)
+                            if m.modifiers.contains(KeyModifiers::SHIFT) && m.column >= side =>
+                        {
+                            view.selecting = Some(((m.column, m.row), (m.column, m.row), false));
+                            view.selection = None;
+                            note_select(view, m.column, m.row, side);
+                        }
+                        MouseEventKind::Drag(MouseButton::Left) if view.selecting.is_some() && m.column >= side => {
+                            if let Some((anchor, _, _)) = view.selecting {
+                                let pos = (m.column, m.row);
+                                view.selecting = Some((anchor, pos, pos != anchor));
+                                view.selection = Some(norm(anchor, pos));
+                                note_select(view, m.column, m.row, side);
+                            }
+                        }
+                        MouseEventKind::Up(MouseButton::Left) if view.selecting.is_some() => {
+                            if let Some((anchor, end, moved)) = view.selecting.take() {
+                                if moved {
+                                    let area = norm(anchor, end);
+                                    let shifted = shift_area(area, side);
+                                    copy_text(&selected_text(&view.rows, shifted));
+                                    view.selection = Some(area);
+                                }
+                            }
+                        }
+                        kind if !view.mouse && m.column >= side => {
+                            let pos = (m.column, m.row);
+                            match kind {
+                                MouseEventKind::Down(MouseButton::Left) => {
+                                    view.selecting = Some((pos, pos, false));
+                                    view.selection = None;
+                                }
+                                MouseEventKind::Drag(MouseButton::Left) => {
+                                    if let Some((anchor, _, _)) = view.selecting {
+                                        view.selecting = Some((anchor, pos, pos != anchor));
+                                        view.selection = Some(norm(anchor, pos));
+                                    }
+                                }
+                                MouseEventKind::Up(MouseButton::Left) => {
+                                    if let Some((anchor, end, moved)) = view.selecting.take() {
+                                        if moved {
+                                            let area = norm(anchor, end);
+                                            copy_text(&selected_text(&view.rows, shift_area(area, side)));
+                                            view.selection = Some(area);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+    Ok(())
+}
+
+fn take_input(
+    sock: &mut std::os::unix::net::UnixStream,
+    term: &mut Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    view: &mut View,
+    pending: &mut Vec<u8>,
+    stall: u8,
+) -> Result<bool, String> {
+    loop {
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        if view.renaming {
+            let byte = pending.remove(0);
+            match byte {
+                0x1b => {
+                    view.renaming = false;
+                    view.rename_buf.clear();
+                    pending.clear();
+                }
+                b'\n' | b'\r' => {
+                    view.renaming = false;
+                    let name = std::mem::take(&mut view.rename_buf);
+                    pending.clear();
+                    if apply_action(sock, term, view, Action::Wire(ClientMsg::Rename { name }))? {
+                        return Ok(true);
+                    }
+                }
+                0x7f | 0x08 => {
+                    view.rename_buf.pop();
+                }
+                byte if !byte.is_ascii_control() => view.rename_buf.push(byte as char),
+                _ => {}
+            }
+            continue;
+        }
+        if view.prefix {
+            let byte = pending.remove(0);
+            view.prefix = false;
+            if let Some(msg) = prefix_action(view, byte) {
+                if apply_action(sock, term, view, msg)? {
+                    return Ok(true);
+                }
+            }
+            continue;
+        }
+        if view.help && overlay_takes_key(pending, stall) {
+            let byte = pending.remove(0);
+            if byte == 0x1b || byte == b'\r' || byte == b'\n' {
+                view.help = false;
+                pending.clear();
+            }
+            continue;
+        }
+        if view.menu.is_some() && overlay_takes_key(pending, stall) {
+            let byte = pending.remove(0);
+            if byte == 0x1b {
+                view.menu = None;
+            }
+            continue;
+        }
+        if pending[0] == 0x02 {
+            pending.remove(0);
+            view.prefix = true;
+            continue;
+        }
+        if mouse_prefix(pending) {
+            if let Some(len) = complete_mouse(pending) {
+                let seq: Vec<u8> = pending.drain(..len).collect();
+                if let Some(ev) = parse_sgr(&seq) {
+                    if view.help {
+                        if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) && help_click_closes(ev.column, ev.row) {
+                            view.help = false;
+                        }
+                        continue;
+                    }
+                    let cols = term.size().map(|s| s.width).unwrap_or(0);
+                    let side = drawn_sidebar(view.sidebar_visible, view.sidebar_width, cols);
+                    let sidebar = side > 0 && ev.column < side.saturating_sub(1);
+                    let split = side > 0 && ev.column + 1 >= side.saturating_sub(1) && ev.column <= side;
+                    let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
+                    if view.dragging || sidebar || split || shift || !view.mouse {
+                        on_mouse(sock, term, view, ev)?;
+                    } else if let Some((col, row)) = pane_pos(ev.column, ev.row, view) {
+                        let button = match ev.kind {
+                            MouseEventKind::Drag(MouseButton::Left) => 32,
+                            MouseEventKind::ScrollUp => 64,
+                            MouseEventKind::ScrollDown => 65,
+                            MouseEventKind::Up(_) => 0,
+                            _ => 0,
+                        };
+                        let release = matches!(ev.kind, MouseEventKind::Up(_));
+                        forward(sock, mouse_report(button, col, row, release).as_bytes())?;
+                    }
+                }
+                continue;
+            }
+            if stall < 2 {
+                return Ok(false);
+            }
+        }
+        let end = pending.iter().position(|b| *b == 0x02).unwrap_or(pending.len());
+        let cut = if end == 0 { 1 } else { end };
+        let bytes: Vec<u8> = pending.drain(..cut).collect();
+        forward(sock, &legacy_keys(&bytes))?;
+    }
+}
+
+fn mouse_prefix(buf: &[u8]) -> bool {
+    b"\x1b[<".starts_with(buf) || buf.starts_with(b"\x1b[<")
+}
+
+/// 弹窗（快捷键 / 右键菜单）打开时，这段输入该不该当按键吃。裸 ESC 也是 SGR 鼠标序列
+/// `\x1b[<…` 的开头，所以要等两拍（约 30ms 没新字节）才认定它是真的 Esc 键。
+/// shortcut: 鼠标序列分包超过 30ms 到齐会被误当 Esc，升级方向是读循环里用超时区分。
+fn overlay_takes_key(buf: &[u8], stall: u8) -> bool {
+    !buf.is_empty() && (!mouse_prefix(buf) || stall >= 2)
+}
+
+fn complete_mouse(buf: &[u8]) -> Option<usize> {
+    if !buf.starts_with(b"\x1b[<") {
+        return None;
+    }
+    buf.iter().skip(3).position(|b| *b == b'M' || *b == b'm').map(|i| i + 4)
+}
+
+fn parse_sgr(seq: &[u8]) -> Option<crossterm::event::MouseEvent> {
+    let text = std::str::from_utf8(seq).ok()?;
+    let release = text.ends_with('m');
+    let body = text.strip_prefix("\u{1b}[<")?.trim_end_matches(['M', 'm']);
+    let mut parts = body.split(';');
+    let cb: u16 = parts.next()?.parse().ok()?;
+    let column = parts.next()?.parse::<u16>().ok()?.saturating_sub(1);
+    let row = parts.next()?.parse::<u16>().ok()?.saturating_sub(1);
+    let mut modifiers = KeyModifiers::empty();
+    if cb & 4 != 0 { modifiers |= KeyModifiers::SHIFT; }
+    if cb & 8 != 0 { modifiers |= KeyModifiers::ALT; }
+    if cb & 16 != 0 { modifiers |= KeyModifiers::CONTROL; }
+    let button = match cb & 3 {
+        1 => MouseButton::Middle,
+        2 => MouseButton::Right,
+        _ => MouseButton::Left,
+    };
+    let kind = if cb & 32 != 0 && cb & 3 == 3 {
+        MouseEventKind::Moved
+    } else if cb & 64 != 0 {
+        if cb & 1 == 0 { MouseEventKind::ScrollUp } else { MouseEventKind::ScrollDown }
+    } else if release {
+        MouseEventKind::Up(button)
+    } else if cb & 32 != 0 {
+        MouseEventKind::Drag(button)
+    } else {
+        MouseEventKind::Down(button)
+    };
+    Some(crossterm::event::MouseEvent { kind, column, row, modifiers })
+}
+
+fn side_width(view: &View, cols: u16) -> u16 {
+    if !view.sidebar_visible {
+        0
+    } else if cols < view.sidebar_width + 2 {
+        view.sidebar_width
+    } else {
+        view.sidebar_width.min(cols.saturating_sub(1))
+    }
+}
+
+fn legacy_keys(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if let Some((len, key)) = kitty_ctrl(&bytes[i..]) {
+                out.push(key);
+                i += len;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn kitty_ctrl(bytes: &[u8]) -> Option<(usize, u8)> {
+    if bytes.len() < 6 || !bytes.starts_with(b"\x1b[") {
+        return None;
+    }
+    let end = bytes.iter().position(|b| *b == b'u')?;
+    let body = std::str::from_utf8(&bytes[2..end]).ok()?;
+    let (code, mods) = body.split_once(';')?;
+    let code: u32 = code.parse().ok()?;
+    let mods: u32 = mods.parse().ok()?;
+    if mods & 4 == 0 || !(97..=122).contains(&code) {
+        return None;
+    }
+    Some((end + 1, (code - 96) as u8))
+}
+
+fn forward(sock: &mut std::os::unix::net::UnixStream, bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    send(sock, &ClientMsg::Input { data: String::from_utf8_lossy(bytes).into_owned() })
+}
+
+fn prefix_action(view: &mut View, byte: u8) -> Option<Action> {
+    match byte {
+        b'?' | b'h' => {
+            view.help = true;
+            None
+        }
+        b'b' => {
+            view.sidebar_visible = !view.sidebar_visible;
+            Some(Action::Wire(ClientMsg::Sidebar { visible: view.sidebar_visible, width: view.sidebar_width }))
+        }
+        b'c' => Some(Action::Wire(ClientMsg::New { args: String::new() })),
+        b'x' => Some(Action::Wire(ClientMsg::Close)),
+        b'n' => Some(Action::Wire(ClientMsg::Focus { id: neighbor(view, 1) })),
+        b'p' => Some(Action::Wire(ClientMsg::Focus { id: neighbor(view, -1) })),
+        b',' => {
+            view.renaming = true;
+            view.rename_buf.clear();
+            None
+        }
+        b'd' | b'q' => Some(Action::Quit),
+        b'1'..=b'9' => {
+            let n = (byte - b'1') as usize;
+            view.cards.get(n).map(|card| Action::Wire(ClientMsg::Focus { id: card.id }))
+        }
+        _ => None,
+    }
+}
+
+fn apply_action(
+    sock: &mut std::os::unix::net::UnixStream,
+    term: &mut Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    view: &mut View,
+    msg: Action,
+) -> Result<bool, String> {
+    match msg {
+        Action::Quit => Ok(true),
+        Action::Wire(msg) => {
+            send(sock, &msg)?;
+            if matches!(msg, ClientMsg::Sidebar { .. } | ClientMsg::New { .. }) {
+                send_resize(sock, term, view)?;
+            }
+            Ok(false)
+        }
+    }
+}
+
+fn set_nonblocking(fd: std::os::fd::RawFd) {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags >= 0 {
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK); }
+    }
+}
+
+fn term_size() -> (u16, u16) {
+    let mut size = libc::winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
+    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } == 0 && size.ws_col > 0 {
+        (size.ws_col, size.ws_row)
+    } else {
+        (80, 24)
+    }
+}
+
+enum Action {
+    Quit,
+    Wire(ClientMsg),
+}
+
+fn on_key(view: &mut View, key: KeyEvent) -> Option<Action> {
+    view.selection = None;
+    if view.renaming {
+        match key.code {
+            KeyCode::Esc => {
+                view.renaming = false;
+                view.rename_buf.clear();
+            }
+            KeyCode::Enter => {
+                view.renaming = false;
+                let name = std::mem::take(&mut view.rename_buf);
+                return Some(Action::Wire(ClientMsg::Rename { name }));
+            }
+            KeyCode::Backspace => {
+                view.rename_buf.pop();
+            }
+            KeyCode::Char(c) => view.rename_buf.push(c),
+            _ => {}
+        }
+        return None;
+    }
+    if view.help {
+        view.help = false;
+        return None;
+    }
+    if view.prefix {
+        view.prefix = false;
+        return match key.code {
+            KeyCode::Char('?') | KeyCode::Char('h') => {
+                view.help = true;
+                None
+            }
+            KeyCode::Char('b') => {
+                view.sidebar_visible = !view.sidebar_visible;
+                Some(Action::Wire(ClientMsg::Sidebar {
+                    visible: view.sidebar_visible,
+                    width: view.sidebar_width,
+                }))
+            }
+            KeyCode::Char('c') => Some(Action::Wire(ClientMsg::New { args: String::new() })),
+            KeyCode::Char('x') => Some(Action::Wire(ClientMsg::Close)),
+            KeyCode::Char('n') | KeyCode::Down => {
+                Some(Action::Wire(ClientMsg::Focus { id: neighbor(view, 1) }))
+            }
+            KeyCode::Char('p') | KeyCode::Up => {
+                Some(Action::Wire(ClientMsg::Focus { id: neighbor(view, -1) }))
+            }
+            KeyCode::Char(',') => {
+                view.renaming = true;
+                view.rename_buf.clear();
+                None
+            }
+            KeyCode::Char('d') | KeyCode::Char('q') => Some(Action::Quit),
+            KeyCode::Char(c) if c.is_ascii_digit() => {
+                let n = (c as u8 - b'0') as usize;
+                view.cards.get(n.saturating_sub(1)).map(|card| Action::Wire(ClientMsg::Focus { id: card.id }))
+            }
+            _ => None,
+        };
+    }
+    if key.code == KeyCode::Char('b') && key.modifiers.contains(KeyModifiers::CONTROL)
+        || key.code == KeyCode::Char('\u{2}')
+    {
+        view.prefix = true;
+        return None;
+    }
+    Some(Action::Wire(ClientMsg::Input { data: encode_key(key) }))
+}
+
+fn clear_cells(buf: &mut ratatui::buffer::Buffer, rect: Rect) {
+    let right = rect.x.saturating_add(rect.width);
+    let bottom = rect.y.saturating_add(rect.height);
+    if rect.x > 0 {
+        for y in rect.y..bottom {
+            let symbol = buf[(rect.x, y)].symbol().to_string();
+            if unicode_width::UnicodeWidthStr::width(symbol.as_str()) > 1 {
+                buf[(rect.x - 1, y)].set_symbol(" ").set_style(Style::default());
+            }
+        }
+    }
+    for y in rect.y..bottom {
+        for x in rect.x..right {
+            buf[(x, y)].set_symbol(" ").set_style(Style::default());
+        }
+    }
+}
+
+fn menu_hit(id: u64, x: u16, y: u16, width: u16, column: u16, row: u16) -> Option<(u64, u8)> {
+    if column < x || column >= x + width {
+        return None;
+    }
+    if row == y {
+        Some((id, 0))
+    } else if row == y + 1 {
+        Some((id, 1))
+    } else {
+        None
+    }
+}
+
+fn tab_menu(hover: u8, width: u16) -> Paragraph<'static> {
+    let row = |label: &str, on: bool| {
+        let style = if on {
+            Style::default().fg(Color::Rgb(20, 24, 36)).bg(Color::Rgb(130, 170, 230))
+        } else {
+            Style::default().fg(Color::Rgb(205, 214, 244)).bg(Color::Rgb(30, 32, 48))
+        };
+        Line::from(Span::styled(fit(&format!(" {label}"), width as usize), style))
+    };
+    Paragraph::new(vec![row("重命名", hover == 0), row("关闭", hover == 1)])
+}
+
+fn card_at(view: &View, row: u16) -> Option<u64> {
+    if row == 0 {
+        return None;
+    }
+    let index = view.scroll as usize + (row as usize - 1) / 4;
+    view.cards.get(index).map(|card| card.id)
+}
+
+fn display_name(name: &str) -> &str {
+    let name = name.trim();
+    name.strip_prefix("π - ")
+        .or_else(|| name.strip_prefix("π-"))
+        .or_else(|| name.strip_prefix("pi - "))
+        .filter(|rest| !rest.trim().is_empty())
+        .unwrap_or(name)
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::*;
+
+    #[test]
+    fn click_row_maps_to_card() {
+        let mut view = View::new();
+        view.cards = vec![
+            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new() },
+            Card { id: 5, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new() },
+        ];
+        assert_eq!(card_at(&view, 1), Some(1));
+        assert_eq!(card_at(&view, 5), Some(5));
+        assert_eq!(card_at(&view, 0), None);
+        assert_eq!(display_name("π - Simple Greeting Hello"), "Simple Greeting Hello");
+        assert_eq!(display_name("π"), "π");
+        assert_eq!(legacy_keys(b"\x1b[118;5u"), b"\x16");
+    }
+}
+
+fn neighbor(view: &View, delta: isize) -> u64 {
+    let pos = view.cards.iter().position(|c| c.id == view.focused).unwrap_or(0) as isize;
+    let next = (pos + delta).rem_euclid(view.cards.len().max(1) as isize) as usize;
+    view.cards.get(next).map(|c| c.id).unwrap_or(view.focused)
+}
+
+fn encode_key(key: KeyEvent) -> String {
+    let mods = modifier_bits(key.modifiers);
+    if mods != 1 {
+        if let Some(code) = kitty_code(key.code) {
+            return format!("\x1b[{code};{mods}u");
+        }
+    }
+    match key.code {
+        KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::CONTROL) && c.is_ascii_alphabetic() => {
+            char::from(c.to_ascii_lowercase() as u8 - b'a' + 1).to_string()
+        }
+        KeyCode::Char(c) => c.to_string(),
+        KeyCode::Enter => "\r".into(),
+        KeyCode::Backspace => "\x7f".into(),
+        KeyCode::Tab => "\t".into(),
+        KeyCode::Esc => "\x1b".into(),
+        KeyCode::Up => "\x1b[A".into(),
+        KeyCode::Down => "\x1b[B".into(),
+        KeyCode::Right => "\x1b[C".into(),
+        KeyCode::Left => "\x1b[D".into(),
+        other => kitty_code(other).map(|code| format!("\x1b[{code}u")).unwrap_or_default(),
+    }
+}
+
+fn modifier_bits(mods: KeyModifiers) -> u8 {
+    let mut bits = 1u8;
+    if mods.contains(KeyModifiers::SHIFT) { bits += 1; }
+    if mods.contains(KeyModifiers::ALT) { bits += 2; }
+    if mods.contains(KeyModifiers::CONTROL) { bits += 4; }
+    bits
+}
+
+fn kitty_code(code: KeyCode) -> Option<u32> {
+    Some(match code {
+        KeyCode::Enter => 13,
+        KeyCode::Tab => 9,
+        KeyCode::Backspace => 127,
+        KeyCode::Esc => 27,
+        KeyCode::Left => 57417,
+        KeyCode::Right => 57418,
+        KeyCode::Up => 57419,
+        KeyCode::Down => 57420,
+        _ => return None,
+    })
+}
+
+fn drawn_sidebar(visible: bool, width: u16, cols: u16) -> u16 {
+    if !visible || cols < 2 {
+        0
+    } else {
+        width.clamp(16, 120).min(cols.saturating_sub(1))
+    }
+}
+
+fn pane_cols(total: u16, visible: bool, width: u16) -> u16 {
+    let side = drawn_sidebar(visible, width, total);
+    total.saturating_sub(side).max(1)
+}
+
+fn read_sock(sock: &mut std::os::unix::net::UnixStream, view: &mut View) {
+    let mut tmp = [0u8; 65536];
+    match sock.read(&mut tmp) {
+        Ok(0) => {}
+        Ok(n) => {
+            view.raw.extend_from_slice(&tmp[..n]);
+            while let Some(i) = view.raw.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = view.raw.drain(..=i).collect();
+                if let Ok(msg) = serde_json::from_slice::<ServerMsg>(&line) {
+                    apply(view, msg);
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock || err.kind() == std::io::ErrorKind::TimedOut => {}
+        Err(_) => {}
+    }
+}
+
+fn apply(view: &mut View, msg: ServerMsg) {
+    match msg {
+        ServerMsg::Layout { cards, sidebar_visible, sidebar_width, focused } => {
+            view.cards = cards;
+            view.sidebar_visible = sidebar_visible;
+            view.sidebar_width = sidebar_width;
+            view.focused = focused;
+            view.ready = true;
+        }
+        ServerMsg::Screen { cursor, hide_cursor, mouse, rows } => {
+            view.cursor = cursor;
+            view.hide_cursor = hide_cursor;
+            view.mouse = mouse;
+            view.rows = rows.into_iter().map(flatten_row).collect();
+        }
+        ServerMsg::Bye => {}
+    }
+}
+
+fn draw(f: &mut ratatui::Frame, view: &mut View) {
+    let area = f.area();
+    let side = if view.sidebar_visible { view.sidebar_width.min(area.width.saturating_sub(1)) } else { 0 };
+    view.side = side;
+    if side > 0 {
+        let rect = Rect::new(0, 0, side, area.height);
+        f.render_widget(sidebar(view, side, area.height), rect);
+    }
+    let pane = Rect::new(side, 0, area.width.saturating_sub(side), area.height);
+    f.render_widget(screen_para(view), pane);
+    if let Some((r1, c1, r2, c2)) = view.selection {
+        for row in r1..=r2.min(area.height.saturating_sub(1)) {
+            let from = if row == r1 { c1 } else { side };
+            let to = if row == r2 { c2 } else { area.width.saturating_sub(1) };
+            let mut col = from.max(side);
+            while col <= to && col < area.width {
+                let cell = &mut f.buffer_mut()[(col, row)];
+                let width = unicode_width::UnicodeWidthStr::width(cell.symbol()).max(1) as u16;
+                cell.set_style(cell.style().add_modifier(Modifier::REVERSED));
+                col = col.saturating_add(width);
+            }
+        }
+    }
+    mark_selection(f.buffer_mut(), view.selection, area.width, area.height);
+    if view.prefix {
+        let rect = Rect::new(0, area.height.saturating_sub(1), area.width, 1);
+        f.render_widget(prefix_bar(), rect);
+    }
+    if view.help {
+        render_help(f, help_rect(area.width, area.height));
+    }
+    if let Some((_, x, y, width)) = view.menu {
+        let rect = Rect::new(x, y, width.min(area.width.saturating_sub(x)), 2.min(area.height.saturating_sub(y)));
+        clear_cells(f.buffer_mut(), rect);
+        f.render_widget(tab_menu(view.menu_hover, rect.width), rect);
+    }
+    if !view.debug_mouse.is_empty() {
+        let rect = Rect::new(side, area.height.saturating_sub(1), area.width.saturating_sub(side), 1);
+        f.render_widget(
+            Paragraph::new(view.debug_mouse.clone()).style(Style::default().fg(Color::Black).bg(Color::Yellow)),
+            rect,
+        );
+    }
+    if !view.hide_cursor && !view.rows.is_empty() && !view.help {
+        let x = pane.x + view.cursor[0].min(pane.width.saturating_sub(1));
+        let y = pane.y + view.cursor[1].min(pane.height.saturating_sub(1));
+        f.set_cursor_position((x, y));
+    }
+}
+
+fn max_scroll(cards: usize, height: u16) -> u16 {
+    let visible = (height.saturating_sub(2) / 4) as usize;
+    cards.saturating_sub(visible.max(1)) as u16
+}
+
+fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
+    let muted = Color::DarkGray;
+    let text_w = width.saturating_sub(1) as usize;
+    let limit = height.saturating_sub(1) as usize;
+    let mut lines = vec![side_line("×", Style::default().fg(muted), text_w)];
+    let start = view.scroll as usize;
+    for card in view.cards.iter().skip(start) {
+        if lines.len() + 4 > limit {
+            break;
+        }
+        let on = card.id == view.focused;
+        let title = if on {
+            Style::default().fg(Color::Black).bg(Color::White).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        let sub = if on { Style::default().fg(Color::Black).bg(Color::White) } else { Style::default().fg(muted) };
+        lines.push(side_line(&format!("{} {}", icon(&card.state), display_name(&card.name)), title, text_w));
+        let mid = match (card.model.is_empty(), card.activity.as_str()) {
+            (true, "" | "—") => String::new(),
+            (true, activity) => activity.to_string(),
+            (false, "" | "—") => card.model.clone(),
+            (false, activity) => format!("{}  {}", card.model, activity),
+        };
+        lines.push(side_line(&format!("  {mid}"), sub, text_w));
+        lines.push(side_line(&format!("  {}", card.summary), sub, text_w));
+        lines.push(side_line("", Style::default(), text_w));
+    }
+    if view.renaming && lines.len() < limit {
+        lines.push(side_line(&format!("改名: {}", view.rename_buf), Style::default(), text_w));
+    }
+    while lines.len() < limit {
+        lines.push(side_line("", Style::default(), text_w));
+    }
+    lines.push(side_line("快捷键", Style::default().fg(muted), text_w));
+    Paragraph::new(lines)
+}
+
+fn side_line(text: &str, style: Style, text_w: usize) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(fit(text, text_w), style),
+        Span::styled("│", Style::default().fg(Color::DarkGray)),
+    ])
+}
+
+fn flatten_row(row: ScreenRow) -> Vec<Paint> {
+    match row {
+        ScreenRow::Runs(runs) => runs,
+        ScreenRow::Plain(text) => vec![Paint { text, fg: None, bg: None, bold: false, reverse: false, width: 0 }],
+    }
+}
+
+fn screen_para(view: &View) -> Paragraph<'static> {
+    if view.rows.is_empty() {
+        return Paragraph::new("连接中…");
+    }
+    let lines = view.rows.iter().map(|runs| Line::from(paint_line(runs))).collect::<Vec<_>>();
+    Paragraph::new(lines)
+}
+
+fn mark_selection(buf: &mut ratatui::buffer::Buffer, selection: Option<(u16, u16, u16, u16)>, cols: u16, rows: u16) {
+    let Some((r1, c1, r2, c2)) = selection else {
+        return;
+    };
+    for row in r1..=r2 {
+        if row >= rows {
+            break;
+        }
+        let from = if row == r1 { c1 } else { 0 };
+        let to = if row == r2 { c2 } else { cols.saturating_sub(1) };
+        let mut col = from;
+        while col <= to && col < cols {
+            let cell = &mut buf[(col, row)];
+            cell.set_style(cell.style().add_modifier(Modifier::REVERSED));
+            col += cell.symbol().chars().next().and_then(unicode_width::UnicodeWidthChar::width).unwrap_or(1).max(1) as u16;
+        }
+    }
+}
+
+fn shift_area(area: (u16, u16, u16, u16), side: u16) -> (u16, u16, u16, u16) {
+    let (r1, c1, r2, c2) = area;
+    (r1, c1.saturating_sub(side), r2, c2.saturating_sub(side))
+}
+
+fn paint_line(runs: &[Paint]) -> Vec<Span<'static>> {
+    runs.iter().map(|run| Span::styled(run.text.clone(), paint_style(run))).collect()
+}
+
+fn paint_style(run: &Paint) -> Style {
+    let mut style = Style::default();
+    if let Some([r, g, b]) = run.fg {
+        style = style.fg(Color::Rgb(r, g, b));
+    }
+    if let Some([r, g, b]) = run.bg {
+        style = style.bg(Color::Rgb(r, g, b));
+    }
+    if run.bold {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if run.reverse {
+        style = style.add_modifier(Modifier::REVERSED);
+    }
+    style
+}
+
+fn overlaps(row: u16, from: u16, to: u16, area: (u16, u16, u16, u16)) -> bool {
+    let (r1, c1, r2, c2) = area;
+    if row < r1 || row > r2 {
+        return false;
+    }
+    let start = if row == r1 { c1 } else { 0 };
+    let end = if row == r2 { c2.saturating_add(1) } else { u16::MAX };
+    from < end && to > start
+}
+
+fn note_select(view: &mut View, column: u16, row: u16, side: u16) {
+    view.debug_mouse = format!("鼠标列={column} 行={row} 侧栏={side} 高亮列={column}");
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/pi-dock-select.log")
+        .and_then(|mut f| {
+            use std::io::Write as _;
+            writeln!(f, "{}", view.debug_mouse)
+        });
+}
+
+fn pane_pos(column: u16, row: u16, view: &View) -> Option<(u16, u16)> {
+    let side = drawn_sidebar(view.sidebar_visible, view.sidebar_width, term_size().0);
+    if column < side {
+        None
+    } else {
+        Some((column - side, row))
+    }
+}
+
+fn norm(a: (u16, u16), b: (u16, u16)) -> (u16, u16, u16, u16) {
+    if (a.1, a.0) <= (b.1, b.0) { (a.1, a.0, b.1, b.0) } else { (b.1, b.0, a.1, a.0) }
+}
+
+fn mouse_report(button: u8, col: u16, row: u16, release: bool) -> String {
+    let end = if release { 'm' } else { 'M' };
+    format!("\x1b[<{button};{};{}{end}", col + 1, row + 1)
+}
+
+fn selected_text(rows: &[Vec<Paint>], area: (u16, u16, u16, u16)) -> String {
+    let (r1, c1, r2, c2) = area;
+    rows.iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            let row = *i as u16;
+            row >= r1 && row <= r2
+        })
+        .map(|(i, runs)| {
+            let row = i as u16;
+            let from = if row == r1 { c1 } else { 0 };
+            let to = if row == r2 { c2 } else { u16::MAX };
+            slice_row(runs, from, to)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn slice_row(runs: &[Paint], from: u16, to: u16) -> String {
+    let mut out = String::new();
+    let mut col = 0u16;
+    for run in runs {
+        for ch in run.text.chars() {
+            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
+            let next = col.saturating_add(w.max(1));
+            if col >= from && col <= to {
+                out.push(ch);
+            }
+            col = next;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn copy_text(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Ok(mut child) = std::process::Command::new("wl-copy")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        if let Some(stdin) = child.stdin.as_mut() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        drop(child.stdin.take());
+        let _ = child.wait();
+    }
+}
+
+fn prefix_bar() -> Paragraph<'static> {
+    let mode = Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD);
+    let key = Style::default().fg(Color::Cyan).bg(Color::Black);
+    let text = Style::default().fg(Color::White).bg(Color::Black);
+    Paragraph::new(Line::from(vec![
+        Span::styled(" PREFIX ", mode),
+        Span::styled(" esc", key),
+        Span::styled(" 取消  ", text),
+        Span::styled("b", key),
+        Span::styled(" 侧栏  ", text),
+        Span::styled("c", key),
+        Span::styled(" 新建  ", text),
+        Span::styled("x", key),
+        Span::styled(" 关闭  ", text),
+        Span::styled("n/p", key),
+        Span::styled(" 切换  ", text),
+        Span::styled(",", key),
+        Span::styled(" 改名  ", text),
+        Span::styled("d", key),
+        Span::styled(" 离开  ", text),
+        Span::styled("?", key),
+        Span::styled(" 快捷键", text),
+    ]))
+}
+
+fn render_help(f: &mut ratatui::Frame, rect: Rect) {
+    // Block 只填样式不填字符；不清掉旧格子，快捷键面板会和底下的终端内容叠在一起。
+    clear_cells(f.buffer_mut(), rect);
+    f.render_widget(help_panel(rect.width, rect.height), rect);
+}
+
+fn help_rect(cols: u16, rows: u16) -> Rect {
+    let w = cols.min(76).max(40).min(cols);
+    let h = 20.min(rows);
+    Rect::new(cols.saturating_sub(w) / 2, rows.saturating_sub(h) / 2, w, h)
+}
+
+fn help_click_closes(column: u16, row: u16) -> bool {
+    let (cols, rows) = term_size();
+    let rect = help_rect(cols, rows);
+    let inside = column >= rect.x && column < rect.x + rect.width && row >= rect.y && row < rect.y + rect.height;
+    if !inside {
+        return true;
+    }
+    let close_w = unicode_width::UnicodeWidthStr::width(" esc 关闭 ") as u16;
+    row == rect.y + 1 && column + close_w + 1 >= rect.x + rect.width
+}
+
+fn help_panel(width: u16, height: u16) -> Paragraph<'static> {
+    let bg = Color::Rgb(24, 24, 37);
+    let text = Style::default().fg(Color::Rgb(205, 214, 244)).bg(bg);
+    let key = Style::default().fg(Color::Rgb(203, 166, 247)).bg(bg);
+    let group = Style::default().fg(Color::Rgb(137, 180, 250)).bg(bg);
+    let dim = Style::default().fg(Color::Rgb(108, 112, 134)).bg(bg);
+    let close = Style::default().fg(Color::Rgb(24, 24, 37)).bg(Color::Rgb(137, 180, 250));
+    let inner = width.saturating_sub(2) as usize;
+    let close_label = " esc 关闭 ";
+    let gap = inner.saturating_sub(
+        unicode_width::UnicodeWidthStr::width(" keybinds") + unicode_width::UnicodeWidthStr::width(close_label),
+    );
+    let row = |k: &str, label: &str| {
+        Line::from(vec![
+            Span::styled(format!(" {k:<28}"), key),
+            Span::styled(label.to_string(), text),
+        ])
+    };
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(" keybinds", text.add_modifier(Modifier::BOLD)),
+            Span::styled(" ".repeat(gap), text),
+            Span::styled(close_label, close),
+        ]),
+        Line::from(Span::styled("", text)),
+        Line::from(Span::styled(" 标签", group)),
+        row("prefix+b", "收起或打开侧栏"),
+        row("prefix+c", "新建终端"),
+        row("prefix+x", "关闭当前"),
+        row("prefix+n / p", "下一个 / 上一个"),
+        row("prefix+1..9", "切到第几个"),
+        row("prefix+," , "改名"),
+        row("prefix+d", "离开，会话继续跑"),
+        row("prefix+?", "本页"),
+        Line::from(Span::styled("", text)),
+        Line::from(Span::styled(" Pi", group)),
+        row("shift+拖动", "框选并复制"),
+    ];
+    let inner_h = height.saturating_sub(2) as usize;
+    while lines.len() + 1 < inner_h {
+        lines.push(Line::from(Span::styled("", text)));
+    }
+    lines.push(Line::from(Span::styled(" 关闭 esc", dim)));
+    Paragraph::new(lines)
+    .block(
+        Block::bordered()
+            .border_style(Style::default().fg(Color::Rgb(137, 180, 250)))
+            .style(Style::default().bg(bg)),
+    )
+}
+
+fn icon(state: &str) -> &'static str {
+    match state {
+        "working" => "●",
+        "blocked" => "‖",
+        "done" | "error" => "✓",
+        "dead" => "×",
+        _ => "○",
+    }
+}
+
+fn fit(s: &str, width: usize) -> String {
+    let width_of = |ch: char| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+    let full: usize = s.chars().map(width_of).sum();
+    let mut out = String::new();
+    let mut used = 0usize;
+    if full > width {
+        let keep = width.saturating_sub(3);
+        for ch in s.chars() {
+            let w = width_of(ch);
+            if used + w > keep {
+                break;
+            }
+            out.push(ch);
+            used += w;
+        }
+        if width >= 3 {
+            out.push_str("...");
+            used += 3;
+        }
+    } else {
+        for ch in s.chars() {
+            out.push(ch);
+            used += width_of(ch);
+        }
+    }
+    while used < width {
+        out.push(' ');
+        used += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fit, overlay_takes_key, mouse_prefix, render_help};
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+    use ratatui::style::{Color, Style};
+    use ratatui::Terminal;
+
+    #[test]
+    fn clips_with_ellipsis() {
+        let shown = fit("重写 herdr 的标签", 8);
+        assert!(shown.trim_end().ends_with("..."));
+        assert_eq!(unicode_width::UnicodeWidthStr::width(shown.as_str()), 8);
+        assert_eq!(fit("短", 4).trim_end(), "短");
+    }
+
+    #[test]
+    fn help_panel_covers_old_cells() {
+        let rect = Rect::new(0, 0, 60, 20);
+        let mut term = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        term.draw(|f| {
+            // 先铺满底下的终端内容，再开弹窗，模拟 help 盖在旧帧上
+            for row in 0..rect.height {
+                f.buffer_mut().set_string(0, row, &"X".repeat(60), Style::default());
+            }
+            render_help(f, rect);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        for row in 0..rect.height {
+            for col in 0..rect.width {
+                assert_ne!(buf[(col, row)].symbol(), "X", "({col},{row}) 透出底下的终端内容");
+            }
+        }
+        assert_eq!(buf[(30, 12)].bg, Color::Rgb(24, 24, 37));
+    }
+
+    #[test]
+    fn bare_escape_closes_overlay_after_waiting() {
+        // 回归：mouse_prefix 把裸 ESC 当成鼠标序列开头，esc 永远关不了弹窗
+        assert!(mouse_prefix(b"\x1b"));
+        assert!(!overlay_takes_key(b"\x1b", 0));
+        assert!(overlay_takes_key(b"\x1b", 2));
+        assert!(overlay_takes_key(b"\r", 0));
+        assert!(!overlay_takes_key(b"\x1b[<0;5;5M", 0));
+        assert!(!overlay_takes_key(b"", 5));
+    }
+
+    #[test]
+    fn selection_keeps_reading_order() {
+        let rows = vec![
+            vec![crate::proto::Paint { text: "hello".into(), fg: None, bg: None, bold: false, reverse: false, width: 5 }],
+            vec![crate::proto::Paint { text: "world".into(), fg: None, bg: None, bold: false, reverse: false, width: 5 }],
+        ];
+        assert_eq!(super::selected_text(&rows, (0, 1, 1, 2)), "ello\nwor");
+    }
+}
+
+fn send_resize(
+    sock: &mut std::os::unix::net::UnixStream,
+    term: &Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    view: &View,
+) -> Result<(), String> {
+    let size = term.size().unwrap_or(ratatui::layout::Size { width: 80, height: 24 });
+    send(sock, &ClientMsg::Resize {
+        cols: pane_cols(size.width, view.sidebar_visible, view.sidebar_width),
+        rows: size.height,
+    })
+}
+
+fn send(sock: &mut std::os::unix::net::UnixStream, msg: &ClientMsg) -> Result<(), String> {
+    let mut line = serde_json::to_string(msg).map_err(|e| e.to_string())?;
+    line.push('\n');
+    sock.set_nonblocking(false).map_err(|e| e.to_string())?;
+    sock.set_write_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
+    let result = sock.write_all(line.as_bytes()).map_err(|e| e.to_string());
+    let _ = sock.set_nonblocking(true);
+    result
+}
+
+fn restore(mut term: Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>) -> Result<(), String> {
+    disable_raw_mode().ok();
+    execute!(term.backend_mut(), LeaveAlternateScreen, event::DisableMouseCapture).ok();
+    term.show_cursor().ok();
+    Ok(())
+}
