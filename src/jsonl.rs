@@ -22,46 +22,81 @@ impl Summary {
     }
 }
 
+const HEAD: u64 = 64 * 1024;
+const CHUNK: u64 = 256 * 1024;
+const LOOKBACK: u64 = 4 * 1024 * 1024;
+
 pub fn read_summary(path: &Path) -> Summary {
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(_) => return Summary::empty(),
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let apply = |bytes: &[u8], into: &mut Summary| {
-        let text = String::from_utf8_lossy(bytes);
-        for line in text.split('\n') {
-            if line.is_empty() {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            fold_line(&v, into);
-        }
-    };
     let mut sum = Summary::empty();
-    if len <= 320 * 1024 {
-        let mut all = Vec::new();
-        let _ = file.read_to_end(&mut all);
+    if len <= HEAD + CHUNK {
+        let all = read_at(&mut file, 0, len);
         apply(&all, &mut sum);
         return sum;
     }
-    // shortcut: a model_change or user message sitting strictly between the head and the tail is missed, upgrade by scanning backward in chunks if a session file grows past 320KB and the card looks stale
-    let mut head = vec![0u8; 64 * 1024];
-    let n = file.read(&mut head).unwrap_or(0);
-    head.truncate(n);
-    apply(&head, &mut sum);
-    let start = len - 256 * 1024;
-    if file.seek(SeekFrom::Start(start)).is_ok() {
-        let mut tail = Vec::new();
-        let _ = file.read_to_end(&mut tail);
-        if let Some(i) = tail.iter().position(|&b| b == b'\n') {
-            tail.drain(..=i);
+    apply(&read_at(&mut file, 0, HEAD), &mut sum);
+    // 从尾部逐块往前，找到第一个带用户消息的块就停。会话结尾常常是几兆的模型输出和
+    // 工具结果，只看固定尾部窗口会把用户消息挤出去，卡片就突然显示成「新会话」。
+    // shortcut: 最后一条用户消息距文件尾超过 LOOKBACK 时仍会显示「新会话」。
+    let floor = len.saturating_sub(LOOKBACK).max(HEAD);
+    let mut cut = floor;
+    let mut end = len;
+    while end > floor {
+        let start = end.saturating_sub(CHUNK).max(floor);
+        if has_user(&read_at(&mut file, start, end)) {
+            cut = start;
+            break;
         }
-        apply(&tail, &mut sum);
+        end = start;
     }
+    // cut 不是行首，这一块的开头半行 JSON 解不开会被跳过；它不可能是最后一条用户消息，
+    // 后面的完整行会覆盖掉需要的字段。
+    apply(&read_at(&mut file, cut, len), &mut sum);
     sum
+}
+
+fn apply(bytes: &[u8], into: &mut Summary) {
+    let text = String::from_utf8_lossy(bytes);
+    for line in text.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        fold_line(&v, into);
+    }
+}
+
+fn has_user(bytes: &[u8]) -> bool {
+    let mut probe = Summary::empty();
+    apply(bytes, &mut probe);
+    !probe.last_user.is_empty()
+}
+
+fn read_at(file: &mut File, start: u64, end: u64) -> Vec<u8> {
+    if end <= start {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; (end - start) as usize];
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut got = 0usize;
+    while got < buf.len() {
+        match file.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(ref err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    buf.truncate(got);
+    buf
 }
 
 fn fold_line(v: &serde_json::Value, into: &mut Summary) {
@@ -192,6 +227,28 @@ mod tests {
         assert_eq!(sum.model, "grok-4.7");
         assert_eq!(sum.session_name, "重写 herdr");
         assert_eq!(sum.last_user, "现在这个herdr 我感觉不太好用");
+        assert_eq!(sum.cwd, "/root");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_user_message_outside_the_fixed_windows() {
+        // 回归：用户消息被挤到 head 64KB 和 tail 256KB 之外时，卡片会显示「新会话」
+        let dir = std::env::temp_dir().join(format!("pi-dock-jsonl-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.jsonl");
+        let mut f = File::create(&path).unwrap();
+        let bulk = |n: usize| "x".repeat(n);
+        writeln!(f, r#"{{"type":"session","cwd":"/root","id":"abc"}}"#).unwrap();
+        writeln!(f, r#"{{"type":"model_change","modelId":"grok-4.7"}}"#).unwrap();
+        writeln!(f, r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"{}"}}]}}}}"#, bulk(100 * 1024)).unwrap();
+        writeln!(f, r#"{{"type":"message","message":{{"role":"user","content":"夹在中间的一句"}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"{}"}}]}}}}"#, bulk(600 * 1024)).unwrap();
+        drop(f);
+        let sum = read_summary(&path);
+        assert_eq!(sum.last_user, "夹在中间的一句");
+        assert_eq!(sum.model, "grok-4.7");
         assert_eq!(sum.cwd, "/root");
         let _ = std::fs::remove_dir_all(&dir);
     }

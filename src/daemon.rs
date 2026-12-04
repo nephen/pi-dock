@@ -424,7 +424,9 @@ impl World {
         let Some(tab) = tab else {
             return false;
         };
-        if mtime == tab.mtime && len == tab.summary_len && !tab.summary.last_user.is_empty() {
+        // 文件没动就不可能凭空多出一条用户消息，所以不再因为摘要是空的就反复重读：
+        // 大文件一次回看最多 4MB，每 150/800ms 重读会把磁盘打满。
+        if mtime == tab.mtime && len == tab.summary_len {
             return false;
         }
         tab.mtime = mtime;
