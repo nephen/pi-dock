@@ -33,7 +33,6 @@ struct View {
     /// 选择模式：不靠 shift，避开 Windows Terminal 把 shift+拖动 占成自己原生选择的行为。
     select_mode: bool,
     selection: Option<(u16, u16, u16, u16)>,
-    debug_mouse: String,
     /// 复制结果的提示，几秒后自动消失。
     status: String,
     status_at: Option<std::time::Instant>,
@@ -65,7 +64,6 @@ impl View {
             selecting: None,
             select_mode: false,
             selection: None,
-            debug_mouse: String::new(),
             status: String::new(),
             status_at: None,
             renaming: false,
@@ -246,15 +244,13 @@ fn on_mouse(
                         {
                             view.selecting = Some(((m.column, m.row), (m.column, m.row), false));
                             view.selection = None;
-                            note_select(view, m.column, m.row, side);
                         }
                         MouseEventKind::Drag(MouseButton::Left) if view.selecting.is_some() && m.column >= side => {
                             if let Some((anchor, _, _)) = view.selecting {
                                 let pos = (m.column, m.row);
                                 view.selecting = Some((anchor, pos, pos != anchor));
                                 view.selection = Some(norm(anchor, pos));
-                                note_select(view, m.column, m.row, side);
-                            }
+                                }
                         }
                         MouseEventKind::Up(MouseButton::Left) if view.selecting.is_some() => {
                             view.select_mode = false;
@@ -870,13 +866,7 @@ fn draw(f: &mut ratatui::Frame, view: &mut View) {
         clear_cells(f.buffer_mut(), rect);
         f.render_widget(tab_menu(view.menu_hover, rect.width), rect);
     }
-    if !view.debug_mouse.is_empty() {
-        let rect = Rect::new(side, area.height.saturating_sub(1), area.width.saturating_sub(side), 1);
-        f.render_widget(
-            Paragraph::new(view.debug_mouse.clone()).style(Style::default().fg(Color::Black).bg(Color::Yellow)),
-            rect,
-        );
-    } else if view.select_mode {
+    if view.select_mode {
         let rect = Rect::new(side, area.height.saturating_sub(1), area.width.saturating_sub(side), 1);
         f.render_widget(
             Paragraph::new("选择模式：拖动鼠标框选，松手就复制；esc 退出")
@@ -1015,18 +1005,6 @@ fn overlaps(row: u16, from: u16, to: u16, area: (u16, u16, u16, u16)) -> bool {
     let start = if row == r1 { c1 } else { 0 };
     let end = if row == r2 { c2.saturating_add(1) } else { u16::MAX };
     from < end && to > start
-}
-
-fn note_select(view: &mut View, column: u16, row: u16, side: u16) {
-    view.debug_mouse = format!("鼠标列={column} 行={row} 侧栏={side} 高亮列={column}");
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/tmp/pi-dock-select.log")
-        .and_then(|mut f| {
-            use std::io::Write as _;
-            writeln!(f, "{}", view.debug_mouse)
-        });
 }
 
 fn pane_pos(column: u16, row: u16, view: &View) -> Option<(u16, u16)> {
