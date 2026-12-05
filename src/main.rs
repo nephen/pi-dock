@@ -20,6 +20,7 @@ fn dispatch() -> Result<(), String> {
         Some("stop") => stop(),
         Some("install-hook") => install_hook(),
         Some("uninstall-hook") => uninstall_hook(),
+        Some("clip-test") => clip_test(args.next()),
         Some("update") => {
             let rest: Vec<String> = args.collect();
             let (yes, handoff) = flags(&rest);
@@ -34,7 +35,7 @@ fn dispatch() -> Result<(), String> {
         Some("import-herdr") => import(args.any(|a| a == "--yes")),
         Some("-h") | Some("--help") => {
             println!(
-                "pi-dock\n  打开界面，没有 daemon 时拉起它\n  stop\n  install-hook    装 pi 扩展，让会话自己报路径（需重启 daemon）\n  update [--yes]        重新构建→换二进制→重启 daemon（有 tab 在跑会先拦一下）\n  update --handoff      同上但不打断：把 PTY 交给新 daemon\n  uninstall-hook\n  import-herdr --yes   停掉 Herdr，把 session.json 写成 layout\n\n界面里 Ctrl+b c 新建终端。在里面自己运行 pi，例如 pi --ssh 170-container:/data/jax"
+                "pi-dock\n  打开界面，没有 daemon 时拉起它\n  stop\n  clip-test [文本]  诊断剪贴板链路（写一次再读回比对）\n  install-hook    装 pi 扩展，让会话自己报路径（需重启 daemon）\n  update [--yes]        重新构建→换二进制→重启 daemon（有 tab 在跑会先拦一下）\n  update --handoff      同上但不打断：把 PTY 交给新 daemon\n  uninstall-hook\n  import-herdr --yes   停掉 Herdr，把 session.json 写成 layout\n\n界面里 Ctrl+b c 新建终端。在里面自己运行 pi，例如 pi --ssh 170-container:/data/jax"
             );
             Ok(())
         }
@@ -104,6 +105,35 @@ mod tests {
         assert_eq!(flags(&only), (false, true));
         assert_eq!(flags(&[]), (false, false));
     }
+}
+
+/// 诊断剪贴板链路：真走一次 copy_text，再把剪贴板读回来对比。
+/// 界面里复制不灵时先跑这个，能分清是选区取文本的问题还是写剪贴板的问题。
+fn clip_test(given: Option<String>) -> Result<(), String> {
+    use std::time::Duration;
+    let text = given.unwrap_or_else(|| format!("pi-dock 剪贴板自检 中文 {}", std::process::id()));
+    println!("准备复制 {} 字: {text:?}", text.chars().count());
+    println!("PATH 里有 powershell.exe: {}", pi_dock::ui::which("powershell.exe"));
+    println!("PATH 里有 wl-copy/xclip/xsel: {}", ["wl-copy", "xclip", "xsel"].iter().any(|t| pi_dock::ui::which(t)));
+    let report = pi_dock::ui::copy_text(&text)?;
+    println!("copy_text 返回: {report}");
+    if !pi_dock::ui::which("powershell.exe") {
+        println!("本机没 powershell.exe，没法读回验证（非 WSL）");
+        return Ok(());
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard"])
+        .output()
+        .map_err(|e| format!("跑 powershell 读回: {e}"))?;
+    let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").trim_end().to_string();
+    if got == text {
+        println!("✓ 剪贴板内容逐字一致，复制链路是通的");
+    } else {
+        println!("✗ 剪贴板不是刚写的东西：读回 {got:?}");
+        println!("  要么写入失败，要么被别的工具（外层终端自己的选择）盖掉了");
+    }
+    Ok(())
 }
 
 fn install_hook() -> Result<(), String> {

@@ -30,6 +30,8 @@ struct View {
     prefix: bool,
     dragging: bool,
     selecting: Option<((u16, u16), (u16, u16), bool)>,
+    /// 选择模式：不靠 shift，避开 Windows Terminal 把 shift+拖动 占成自己原生选择的行为。
+    select_mode: bool,
     selection: Option<(u16, u16, u16, u16)>,
     debug_mouse: String,
     /// 复制结果的提示，几秒后自动消失。
@@ -61,6 +63,7 @@ impl View {
             prefix: false,
             dragging: false,
             selecting: None,
+            select_mode: false,
             selection: None,
             debug_mouse: String::new(),
             status: String::new(),
@@ -213,6 +216,7 @@ fn on_mouse(
                         }
                         MouseEventKind::Up(MouseButton::Left) if view.dragging => view.dragging = false,
                         kind if view.mouse
+                            && !view.select_mode
                             && !m.modifiers.contains(KeyModifiers::SHIFT)
                             && pane_pos(m.column, m.row, view).is_some() =>
                         {
@@ -238,7 +242,7 @@ fn on_mouse(
                             }
                         }
                         MouseEventKind::Down(MouseButton::Left)
-                            if m.modifiers.contains(KeyModifiers::SHIFT) && m.column >= side =>
+                            if (m.modifiers.contains(KeyModifiers::SHIFT) || view.select_mode) && m.column >= side =>
                         {
                             view.selecting = Some(((m.column, m.row), (m.column, m.row), false));
                             view.selection = None;
@@ -253,6 +257,7 @@ fn on_mouse(
                             }
                         }
                         MouseEventKind::Up(MouseButton::Left) if view.selecting.is_some() => {
+                            view.select_mode = false;
                             if let Some((anchor, end, moved)) = view.selecting.take() {
                                 if moved {
                                     let area = norm(anchor, end);
@@ -337,6 +342,14 @@ fn take_input(
             }
             continue;
         }
+        if view.select_mode && !mouse_prefix(pending) && !view.help {
+            let byte = pending.remove(0);
+            if byte == 0x1b {
+                view.select_mode = false;
+            }
+            pending.clear();
+            continue;
+        }
         if view.help && overlay_takes_key(pending, stall) {
             let byte = pending.remove(0);
             if byte == 0x1b || byte == b'\r' || byte == b'\n' {
@@ -372,7 +385,7 @@ fn take_input(
                     let sidebar = side > 0 && ev.column < side.saturating_sub(1);
                     let split = side > 0 && ev.column + 1 >= side.saturating_sub(1) && ev.column <= side;
                     let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
-                    if view.dragging || sidebar || split || shift || !view.mouse {
+                    if view.dragging || sidebar || split || shift || view.select_mode || !view.mouse {
                         on_mouse(sock, term, view, ev)?;
                     } else if let Some((col, row)) = pane_pos(ev.column, ev.row, view) {
                         let button = match ev.kind {
@@ -514,6 +527,10 @@ fn prefix_action(view: &mut View, byte: u8) -> Option<Action> {
         b',' => {
             view.renaming = true;
             view.rename_buf.clear();
+            None
+        }
+        b's' | b'v' => {
+            view.select_mode = true;
             None
         }
         b'd' | b'q' => Some(Action::Quit),
@@ -857,6 +874,13 @@ fn draw(f: &mut ratatui::Frame, view: &mut View) {
         let rect = Rect::new(side, area.height.saturating_sub(1), area.width.saturating_sub(side), 1);
         f.render_widget(
             Paragraph::new(view.debug_mouse.clone()).style(Style::default().fg(Color::Black).bg(Color::Yellow)),
+            rect,
+        );
+    } else if view.select_mode {
+        let rect = Rect::new(side, area.height.saturating_sub(1), area.width.saturating_sub(side), 1);
+        f.render_widget(
+            Paragraph::new("选择模式：拖动鼠标框选，松手就复制；esc 退出")
+                .style(Style::default().fg(Color::Black).bg(Color::Rgb(137, 180, 250))),
             rect,
         );
     } else if !view.status.is_empty() && view.status_at.is_some_and(|at| at.elapsed() < Duration::from_secs(4)) {
@@ -1216,6 +1240,7 @@ fn help_panel(width: u16, height: u16) -> Paragraph<'static> {
         Line::from(Span::styled("", text)),
         Line::from(Span::styled(" Pi", group)),
         row("shift+拖动", "框选并复制"),
+        row("prefix+s", "选择模式：不用按 shift，直接拖动框选"),
     ];
     let inner_h = height.saturating_sub(2) as usize;
     while lines.len() + 1 < inner_h {
@@ -1274,7 +1299,7 @@ fn fit(s: &str, width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit, overlay_takes_key, mouse_prefix, render_help};
+    use super::{fit, mouse_prefix, overlay_takes_key, render_help, View};
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
     use ratatui::style::{Color, Style};
@@ -1307,6 +1332,16 @@ mod tests {
             }
         }
         assert_eq!(buf[(30, 12)].bg, Color::Rgb(24, 24, 37));
+    }
+
+    #[test]
+    fn prefix_s_enters_select_mode_without_touching_the_pane() {
+        // Windows Terminal 会把 shift+拖动 占成自己的原生选择，所以必须有一条不靠 shift 的路。
+        let mut view = View::new();
+        assert!(!view.select_mode);
+        assert!(super::prefix_action(&mut view, b's').is_none(), "进选择模式不该往 pane 发任何消息");
+        assert!(view.select_mode);
+        assert!(super::prefix_action(&mut view, b'v').is_none());
     }
 
     #[test]
