@@ -22,7 +22,7 @@ impl Summary {
     }
 }
 
-const HEAD: u64 = 64 * 1024;
+const HEAD: u64 = 256 * 1024;
 const CHUNK: u64 = 256 * 1024;
 const LOOKBACK: u64 = 4 * 1024 * 1024;
 
@@ -250,6 +250,32 @@ mod tests {
         assert_eq!(sum.last_user, "夹在中间的一句");
         assert_eq!(sum.model, "grok-4.7");
         assert_eq!(sum.cwd, "/root");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_session_name_sitting_past_the_head() {
+        // 回归：pi 把会话名（session_info / auto-tab-name）写在文件早期，实测落在
+        // 170KB 处；head 只有 64KB 时 session_name 永远为空，标题就没有兵底。
+        let dir = std::env::temp_dir().join(format!("pi-dock-jsonl-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("named.jsonl");
+        let mut f = File::create(&path).unwrap();
+        let bulk = |n: usize| "y".repeat(n);
+        writeln!(f, r#"{{"type":"session","cwd":"/root","id":"abc"}}"#).unwrap();
+        writeln!(f, r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"{}"}}]}}}}"#, bulk(120 * 1024)).unwrap();
+        writeln!(f, r#"{{"type":"session_info","name":"重写标签标题"}}"#).unwrap();
+        // 命名之后又跑了大量输出，最后一条用户消息被挤到 1MB 外：反向回看只会从那里
+        // 往後读，早期名字条目就只剩 head 窗口能拿到。
+        writeln!(f, r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"{}"}}]}}}}"#, bulk(900 * 1024)).unwrap();
+        writeln!(f, r#"{{"type":"message","message":{{"role":"user","content":"就这个"}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"{}"}}]}}}}"#, bulk(300 * 1024)).unwrap();
+        drop(f);
+        assert!(path.metadata().unwrap().len() > HEAD + CHUNK);
+        let sum = read_summary(&path);
+        assert_eq!(sum.session_name, "重写标签标题");
+        assert_eq!(sum.last_user, "就这个");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

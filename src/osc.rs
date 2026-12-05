@@ -24,10 +24,13 @@ pub fn strip_run_icon(title: &str) -> String {
 pub fn useful_title(title: &str) -> Option<String> {
     let name = strip_run_icon(title);
     if name.is_empty() || name == "π" || name == "pi" {
-        None
-    } else {
-        Some(name)
+        return None;
     }
+    // pi 刚启动时终端标题就是它自己的命令行（`pi --session /…/x.jsonl`），不是会话名。
+    if name.contains(".jsonl") || name.contains(" --") {
+        return None;
+    }
+    Some(name)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

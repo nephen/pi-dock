@@ -617,8 +617,8 @@ fn apply_events(tab: &mut PtyTab, events: &[Seen], layout: &mut Layout) -> bool 
         match ev {
             Seen::Title(title) => {
                 if let Some(meta) = layout.tabs.iter_mut().find(|t| t.id == tab.id) {
-                    if meta.last_seq == 0 && meta.auto_title != *title {
-                        meta.auto_title = title.clone();
+                    if let Some(clean) = merge_title(&meta.auto_title, title) {
+                        meta.auto_title = clean;
                         dirty = true;
                     }
                 }
@@ -686,7 +686,7 @@ fn split_args(raw: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{card_name, hook_owns_session, is_descendant, pane_id_to_tab, parent_of, peer_pid, seq_is_fresh, shell_arg, shell_quote, split_args};
+    use super::{card_name, hook_owns_session, is_descendant, merge_title, pane_id_to_tab, parent_of, peer_pid, seq_is_fresh, shell_arg, shell_quote, split_args};
     use crate::proto::{ClientMsg, Inbound};
 
     #[test]
@@ -727,6 +727,17 @@ mod tests {
             Inbound::Report(r) => assert!(r.params.agent_session_path.is_none()),
             _ => panic!("没路径的上报解析失败"),
         }
+    }
+
+    #[test]
+    fn command_line_title_never_overwrites_a_real_one() {
+        // 回归：daemon 重启后 pi 启动瞬间的标题是命令行，曾经把十个 tab 的标题全刷成
+        // "pi --session "，而 last_seq 的 gate 又拦住了之后的真实标题。
+        assert_eq!(merge_title("安装 pi-dock 替代 herdr", "pi --session /root/a.jsonl"), None);
+        assert_eq!(merge_title("", "pi --session /root/a.jsonl"), None);
+        assert_eq!(merge_title("", "⠸ 安装 pi-dock 替代 herdr").as_deref(), Some("安装 pi-dock 替代 herdr"));
+        assert_eq!(merge_title("安装 pi-dock 替代 herdr", "⠼ 安装 pi-dock 替代 herdr"), None, "spinner 帧不该写盘");
+        assert_eq!(merge_title("旧名", "⠹ 新名").as_deref(), Some("新名"));
     }
 
     #[test]
@@ -781,6 +792,17 @@ mod tests {
     fn splits_ssh_target() {
         assert_eq!(split_args("--ssh 170-container:/data/jax"), vec!["--ssh", "170-container:/data/jax"]);
         assert_eq!(split_args("--ssh '170 container:/data/jax'"), vec!["--ssh", "170 container:/data/jax"]);
+    }
+}
+
+/// 只接受清洗后有效的标题，且真变了才写。pi 启动瞬间的标题是它自己的命令行，
+/// 不能当会话名存下来；spinner 每帧都变，比较清洗后的值才不会反复写盘。
+fn merge_title(current: &str, incoming: &str) -> Option<String> {
+    let clean = osc::useful_title(incoming)?;
+    if clean == current {
+        None
+    } else {
+        Some(clean)
     }
 }
 
