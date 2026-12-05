@@ -47,6 +47,35 @@ pub enum ScreenRow {
     Plain(String),
 }
 
+/// 已装的 agent hook（herdr 写的 `~/.pi/agent/extensions/herdr-agent-state.ts`）直接往同一个
+/// socket 写 `{"method": ..., "params": {...}}`，和 client 的 `{"op": ...}` 并存。
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Inbound {
+    Op(ClientMsg),
+    Report(ReportMsg),
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReportMsg {
+    pub method: String,
+    #[serde(default)]
+    pub params: ReportParams,
+}
+
+/// hook 还带 source / agent / message / session_start_source / resume_argv，pi-dock 不关心。
+#[derive(Debug, Default, Deserialize)]
+pub struct ReportParams {
+    #[serde(default)]
+    pub pane_id: String,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub seq: Option<u64>,
+    #[serde(default)]
+    pub agent_session_path: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ServerMsg {

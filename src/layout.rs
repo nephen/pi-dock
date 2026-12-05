@@ -24,6 +24,10 @@ pub struct Tab {
     pub auto_title: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// agent hook 最后一次上报的 seq；>0 表示 hook 在报，路径和状态以上报为准，
+    /// 不再靠 /proc 扫描和屏幕猜。
+    #[serde(default)]
+    pub last_seq: u64,
 }
 
 impl Layout {
@@ -48,6 +52,7 @@ impl Layout {
             manual_name: None,
             auto_title: String::new(),
             args: Vec::new(),
+            last_seq: 0,
         });
         self.focused = id;
         id
@@ -118,5 +123,18 @@ mod tests {
         assert!(fresh.tabs.is_empty());
         assert!(backup(&path).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_layouts_without_last_seq() {
+        // 线上 layout.json 没有 last_seq；缺字段必须能读，否则 load() 会把它改名 .bak
+        // 并重建空布局，用户所有 tab 的会话路径就丢了。
+        let text = r#"{"version":1,"next_id":3,"focused":2,"sidebar_visible":true,"sidebar_width":32,
+          "tabs":[{"id":1,"cwd":"/root","session":"/tmp/a.jsonl","manual_name":null,"auto_title":"x","args":[]},
+                  {"id":2,"cwd":"/tmp","session":null,"manual_name":null,"auto_title":"","args":[]}]}"#;
+        let layout: Layout = serde_json::from_str(text).expect("旧格式 layout 读不了");
+        assert_eq!(layout.tabs.len(), 2);
+        assert_eq!(layout.tabs[0].last_seq, 0);
+        assert_eq!(layout.tabs[0].session.as_deref(), Some("/tmp/a.jsonl"));
     }
 }

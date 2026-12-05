@@ -1,7 +1,7 @@
 use crate::jsonl::{self, Summary};
 use crate::layout::{self, Layout};
 use crate::osc::{self, Seen, StatusState, Watch};
-use crate::proto::{Card, ClientMsg, ScreenRow, ServerMsg};
+use crate::proto::{Card, ClientMsg, Inbound, ReportParams, ScreenRow, ServerMsg};
 use crate::screen;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
@@ -26,6 +26,7 @@ const LAYOUT_NAME: &str = "layout.json";
 
 enum Ev {
     Msg(ClientMsg),
+    Report(u64, ReportParams),
     Pty(u64, Vec<u8>),
     PtyEof(u64),
 }
@@ -38,6 +39,8 @@ struct PtyTab {
     parser: vt100::Parser,
     watch: Watch,
     state: String,
+    /// agent hook 报过状态后为 true：不再用屏幕 OSC 猜状态和标题。
+    hook_led: bool,
     summary: Summary,
     mtime: Option<SystemTime>,
     summary_len: u64,
@@ -155,10 +158,24 @@ impl World {
                 match lines.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
-                        if let Ok(msg) = serde_json::from_str::<ClientMsg>(line.trim_end()) {
-                            if tx.send(Ev::Msg(msg)).is_err() {
-                                break;
+                        match serde_json::from_str::<Inbound>(line.trim_end()) {
+                            Ok(Inbound::Op(msg)) => {
+                                if tx.send(Ev::Msg(msg)).is_err() {
+                                    break;
+                                }
                             }
+                            Ok(Inbound::Report(report))
+                                if report.method == "pane.report_agent"
+                                    || report.method == "pane.report_agent_session" =>
+                            {
+                                let Some(id) = pane_id_to_tab(&report.params.pane_id) else {
+                                    continue;
+                                };
+                                if tx.send(Ev::Report(id, report.params)).is_err() {
+                                    break;
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -191,12 +208,20 @@ impl World {
         }
         cmd.env("PI_PROGRAM_STATUS", "1");
         cmd.env("TERM", "xterm-256color");
+        // 直接复用已装的 herdr hook（~/.pi/agent/extensions/herdr-agent-state.ts）：
+        // 它只要看到这三个变量，就会把会话文件路径和 working/idle/blocked 状态发到我们的
+        // socket，比扫 /proc 猜路径和剥屏幕猜状态可靠。
+        cmd.env("HERDR_ENV", "1");
+        cmd.env("HERDR_PANE_ID", format!("tab-{id}"));
+        if let Some(dir) = self.path.parent() {
+            cmd.env("HERDR_SOCKET_PATH", dir.join(SOCK_NAME));
+        }
         let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
         if let Some(path) = session.as_deref().filter(|path| Path::new(path).is_file()) {
-            let line = format!("{} --session {}\n", shell_quote(&pi_bin()), shell_quote(path));
+            let line = format!("{} --session {}\n", shell_arg(&pi_bin()), shell_arg(path));
             let _ = writer.write_all(line.as_bytes());
         }
         let tx = self.tx.clone();
@@ -230,6 +255,7 @@ impl World {
                 parser: vt100::Parser::new(rows, cols, 0),
                 watch: Watch::new(),
                 state: "idle".into(),
+                hook_led: false,
                 summary: empty_summary(),
                 mtime: None,
                 summary_len: 0,
@@ -245,6 +271,7 @@ impl World {
     fn on_event(&mut self, ev: Ev) {
         match ev {
             Ev::Msg(msg) => self.handle(msg),
+            Ev::Report(id, params) => self.handle_report(id, params),
             Ev::Pty(id, bytes) => {
                 if let Some(tab) = self.tabs.get_mut(&id) {
                     let events = tab.watch.feed(&bytes);
@@ -283,7 +310,9 @@ impl World {
             ClientMsg::Input { data } => {
                 if let Some(id) = self.focused() {
                     if let Some(tab) = self.tabs.get_mut(&id) {
-                        tab.state = osc::after_input(&tab.state).to_string();
+                        if !tab.hook_led {
+                            tab.state = osc::after_input(&tab.state).to_string();
+                        }
                         let _ = tab.writer.write_all(data.as_bytes());
                         self.dirty_layout = true;
                     }
@@ -398,7 +427,39 @@ impl World {
         }
     }
 
+    /// hook 上报：会话路径和状态以上报为准，不再靠猜。
+    fn handle_report(&mut self, id: u64, params: ReportParams) {
+        let mut fresh = false;
+        if let Some(meta) = self.layout.tabs.iter_mut().find(|t| t.id == id) {
+            if !seq_is_fresh(params.seq, meta.last_seq) {
+                return;
+            }
+            meta.last_seq = params.seq.unwrap_or(meta.last_seq);
+            if let Some(path) = params.agent_session_path.as_deref().filter(|p| Path::new(p).is_file()) {
+                if meta.session.as_deref() != Some(path) {
+                    meta.session = Some(path.to_string());
+                    fresh = true;
+                }
+            }
+        }
+        if fresh {
+            self.dirty_layout = true;
+        }
+        if let Some(tab) = self.tabs.get_mut(&id) {
+            tab.hook_led = true;
+            if let Some(state) = params.state {
+                if tab.state != state {
+                    tab.state = state;
+                    self.dirty_layout = true;
+                }
+            }
+        }
+    }
+
     fn discover(&mut self, id: u64) {
+        if self.layout.tabs.iter().find(|t| t.id == id).is_some_and(hook_owns_session) {
+            return; // hook 报了会话路径，不再从 /proc 猜
+        }
         let Some(pid) = self.tabs.get(&id).and_then(|t| t.child.process_id()) else {
             return;
         };
@@ -539,13 +600,16 @@ fn apply_events(tab: &mut PtyTab, events: &[Seen], layout: &mut Layout) -> bool 
         match ev {
             Seen::Title(title) => {
                 if let Some(meta) = layout.tabs.iter_mut().find(|t| t.id == tab.id) {
-                    if meta.auto_title != *title {
+                    if meta.last_seq == 0 && meta.auto_title != *title {
                         meta.auto_title = title.clone();
                         dirty = true;
                     }
                 }
             }
             Seen::Status(state) => {
+                if tab.hook_led {
+                    continue;
+                }
                 tab.state = match state {
                     StatusState::Clear => "idle".into(),
                     other => other.as_str().into(),
@@ -553,6 +617,9 @@ fn apply_events(tab: &mut PtyTab, events: &[Seen], layout: &mut Layout) -> bool 
                 dirty = true;
             }
             Seen::PromptStart => {
+                if tab.hook_led {
+                    continue;
+                }
                 let next = osc::after_prompt(&tab.state).to_string();
                 if next != tab.state {
                     tab.state = next;
@@ -608,7 +675,74 @@ fn split_args(raw: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{shell_quote, split_args};
+    use super::{hook_owns_session, pane_id_to_tab, seq_is_fresh, shell_arg, shell_quote, split_args};
+    use crate::proto::{ClientMsg, Inbound};
+
+    #[test]
+    fn proc_scan_yields_only_when_hook_reported_a_path() {
+        let mut meta = crate::layout::Tab {
+            id: 1,
+            cwd: "/root".into(),
+            session: None,
+            manual_name: None,
+            auto_title: String::new(),
+            args: Vec::new(),
+            last_seq: 0,
+        };
+        assert!(!hook_owns_session(&meta)); // 还没上报：继续扫
+        meta.last_seq = 100;
+        assert!(!hook_owns_session(&meta)); // 只报了状态：仍继续扫
+        meta.session = Some("/tmp/a.jsonl".into());
+        assert!(hook_owns_session(&meta)); // 报了路径：扫描让位
+    }
+
+    #[test]
+    fn parses_hook_reports() {
+        // 真实 payload 形状，由 ~/.pi/agent/extensions/herdr-agent-state.ts 发出
+        let line = r#"{"id":"herdr:pi:1700000000000:abc","method":"pane.report_agent","params":{"pane_id":"tab-7","source":"herdr:pi","agent":"pi","state":"working","message":null,"seq":1700000000001001,"agent_session_path":"/root/.pi/agent/sessions/--root--/x.jsonl","resume_argv":null}}"#;
+        let inbound: Inbound = serde_json::from_str(line).unwrap();
+        match inbound {
+            Inbound::Report(r) => {
+                assert_eq!(r.method, "pane.report_agent");
+                assert_eq!(r.params.pane_id, "tab-7");
+                assert_eq!(pane_id_to_tab(&r.params.pane_id), Some(7));
+                assert_eq!(r.params.state.as_deref(), Some("working"));
+                assert_eq!(r.params.seq, Some(1700000000001001));
+            }
+            other => panic!("hook 上报被当成 client 消息: {other:?}"),
+        }
+        let session = r#"{"method":"pane.report_agent_session","params":{"pane_id":"tab-3","agent":"pi","seq":42,"agent_session_path":"/tmp/a.jsonl"}}"#;
+        match serde_json::from_str::<Inbound>(session).unwrap() {
+            Inbound::Report(r) => {
+                assert_eq!(r.params.agent_session_path.as_deref(), Some("/tmp/a.jsonl"));
+                assert_eq!(r.params.state, None);
+            }
+            _ => panic!("report_agent_session 解析失败"),
+        }
+    }
+
+    #[test]
+    fn client_messages_still_parse() {
+        match serde_json::from_str::<Inbound>("{\"op\":\"attach\",\"cols\":120,\"rows\":40}").unwrap() {
+            Inbound::Op(ClientMsg::Attach { cols, rows }) => assert_eq!((cols, rows), (120, 40)),
+            _ => panic!("client 消息被当成 hook 上报"),
+        }
+    }
+
+    #[test]
+    fn stale_report_seq_is_dropped() {
+        assert!(!seq_is_fresh(Some(10), 10));
+        assert!(!seq_is_fresh(Some(9), 10));
+        assert!(seq_is_fresh(Some(11), 10));
+        assert!(seq_is_fresh(None, 10));
+    }
+
+    #[test]
+    fn resume_command_avoids_quoting_a_plain_path() {
+        assert_eq!(shell_arg("pi"), "pi");
+        assert_eq!(shell_arg("/root/.pi/agent/sessions/--root--/a.jsonl"), "/root/.pi/agent/sessions/--root--/a.jsonl");
+        assert_eq!(shell_arg("/tmp/a b.jsonl"), "'/tmp/a b.jsonl'");
+    }
 
     #[test]
     fn quotes_session_path() {
@@ -619,6 +753,25 @@ mod tests {
     fn splits_ssh_target() {
         assert_eq!(split_args("--ssh 170-container:/data/jax"), vec!["--ssh", "170-container:/data/jax"]);
         assert_eq!(split_args("--ssh '170 container:/data/jax'"), vec!["--ssh", "170 container:/data/jax"]);
+    }
+}
+
+/// hook 报过会话路径才让 /proc 扫描下岗。只报状态不报路径时（新会话在第一条消息
+/// 前还没落盘 session 文件）必须继续扫，否则新 tab 会比没有 hook 时更差。
+fn hook_owns_session(meta: &crate::layout::Tab) -> bool {
+    meta.last_seq > 0 && meta.session.is_some()
+}
+
+/// hook 回传的 pane_id 是我们注入的 `tab-<id>`。
+fn pane_id_to_tab(pane_id: &str) -> Option<u64> {
+    pane_id.strip_prefix("tab-")?.parse::<u64>().ok()
+}
+
+/// hook 的 seq 是 Date.now()*1000 起递增；小的就是过期/乱序，丢。不带 seq 当新鲜。
+fn seq_is_fresh(seq: Option<u64>, last: u64) -> bool {
+    match seq {
+        Some(s) if s != 0 => s > last,
+        _ => true,
     }
 }
 
@@ -633,6 +786,18 @@ fn shell_quote(value: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+/// 恢复命令是 type 进 shell 的，绝对路径加引号在不同 shell 里行为不一致（herdr 为此
+/// 强制要求裸命令名），所以安分字符不加引号。
+fn shell_arg(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '+' | '@' | '='));
+    if plain {
+        value.to_string()
+    } else {
+        shell_quote(value)
+    }
 }
 
 fn user_shell() -> String {
@@ -651,13 +816,21 @@ fn user_shell() -> String {
 }
 
 fn pi_bin() -> String {
-    std::env::var("PI_DOCK_PI").unwrap_or_else(|_| {
-        if Path::new("/root/.pi/agent/bin/pi").exists() {
-            "/root/.pi/agent/bin/pi".into()
-        } else {
-            "pi".into()
-        }
-    })
+    if let Some(bin) = std::env::var_os("PI_DOCK_PI") {
+        return bin.to_string_lossy().into_owned();
+    }
+    // 优先裸命令名，PATH 里找不到才退回绝对路径。
+    let in_path = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join("pi").is_file()))
+        .unwrap_or(false);
+    if in_path {
+        return "pi".into();
+    }
+    if Path::new("/root/.pi/agent/bin/pi").exists() {
+        "/root/.pi/agent/bin/pi".into()
+    } else {
+        "pi".into()
+    }
 }
 
 fn session_of_tree(pid: u32) -> Option<String> {
