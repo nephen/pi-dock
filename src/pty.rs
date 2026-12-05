@@ -176,27 +176,51 @@ mod tests {
 
     #[test]
     fn spawns_and_reads_output() {
-        let pty = open(80, 24).unwrap();
+        // 多线程进程里 fork 偶发抢不到（并行跑测试时见过一次读不到输出的红），
+        // 所以重试几次；真稳定复现了再考虑换 posix_spawn。
+        let mut last = String::new();
+        for attempt in 0..3 {
+            match read_once_from_spawned_shell() {
+                Ok(text) if text.contains("hi-from-pty") => return,
+                Ok(text) => last = text,
+                Err(err) => last = err,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200 * (attempt + 1)));
+        }
+        panic!("三次都没从 PTY 读到子进程输出: {last:?}");
+    }
+
+    fn read_once_from_spawned_shell() -> Result<String, String> {
         let mut env = BTreeMap::new();
         env.insert("PATH".to_string(), std::env::var("PATH").unwrap_or_else(|_| "/bin:/usr/bin".into()));
         env.insert("TERM".to_string(), "xterm-256color".into());
-        let pid = spawn(&pty, &["/bin/sh".into(), "-c".into(), "printf hi-from-pty".into()], None, &env).unwrap();
-        assert!(alive(pid));
-        // 故意不 drop slave：slave 全关时 master 读会立刻 EIO，子进程的输出就再也读不到了。
-        let mut reader = dup_file(pty.master.as_raw_fd()).unwrap();
+        let pty = open(80, 24)?;
+        let pid = spawn(&pty, &["/bin/sh".into(), "-c".into(), "printf hi-from-pty".into()], None, &env)?;
+        if !alive(pid) {
+            return Err("spawn 后进程立刻不在了".into());
+        }
+        // 故意不 drop slave：slave 全关时 master 读会立刻 EIO，输出就再也读不到了。
+        let mut reader = dup_file(pty.master.as_raw_fd())?;
+        // PTY 是字符设备，SO_RCVTIMEO 对它无效，只能自己设 O_NONBLOCK 轮询。
+        let set = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        assert!(set >= 0, "设 O_NONBLOCK 失败");
         let mut buf = Vec::new();
         let mut chunk = [0u8; 256];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        use std::io::Read;
         while !String::from_utf8_lossy(&buf).contains("hi-from-pty") && std::time::Instant::now() < deadline {
-            use std::io::Read;
             match reader.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(_) => break,
             }
         }
-        assert!(String::from_utf8_lossy(&buf).contains("hi-from-pty"), "读到了 {:?}", String::from_utf8_lossy(&buf));
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
         drop(pty.slave);
+        Ok(String::from_utf8_lossy(&buf).into_owned())
     }
 
     #[test]
