@@ -27,12 +27,19 @@ fn copy_text_actually_lands_in_the_windows_clipboard() {
     let marker = format!("pi-dock-clip-测试-{}", std::process::id());
     let report = copy_text(&marker).expect("复制该返回成功方式");
     assert!(report.contains("已复制"), "提示该说清走了哪条路: {report}");
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    // Get-Clipboard 的 stdout 默认按控制台代码页（这台是 GBK）输出，必须显式要 UTF-8。
-    let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard"])
-        .output()
-        .expect("跑 powershell");
-    let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").trim_end().to_string();
-    assert_eq!(got, marker, "剪贴板内容不对（编码或写入链路有问题）");
+    // WSL 上 powershell.exe 冷启动可能要几百毫秒，写入未必立刻可见 —— 轮询读回。
+    let mut got = String::new();
+    for _ in 0..25 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // Get-Clipboard 的 stdout 默认按控制台代码页（这台是 GBK）输出，必须显式要 UTF-8。
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard"])
+            .output()
+            .expect("跑 powershell");
+        got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").trim_end().to_string();
+        if got == marker {
+            return;
+        }
+    }
+    panic!("剪贴板内容不对（编码或写入链路有问题）：读回 {got:?}，期望 {marker:?}");
 }
