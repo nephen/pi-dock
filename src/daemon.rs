@@ -29,6 +29,7 @@ const REPORT_TRUST: Duration = Duration::from_secs(600);
 enum Ev {
     Msg(ClientMsg),
     BecomeClient(UnixStream),
+    Reply(UnixStream),
     Report(u64, ReportParams, u32),
     Pty(u64, Vec<u8>),
     PtyEof(u64),
@@ -171,6 +172,11 @@ impl World {
                         match serde_json::from_str::<Inbound>(line.trim_end()) {
                             // 发 op 的是 client（第一条往往就是 resize，不是 attach），
                             // 发 method 的是 hook。只按这个区分，别绑具体 op。
+                            Ok(Inbound::Op(ClientMsg::List)) => {
+                                if let Some(w) = write.take() {
+                                    let _ = tx.send(Ev::Reply(w));
+                                }
+                            }
                             Ok(Inbound::Op(msg)) => {
                                 if let Some(w) = write.take() {
                                     if tx.send(Ev::BecomeClient(w)).is_err() {
@@ -286,6 +292,11 @@ impl World {
                 self.dirty_layout = true;
                 self.dirty_screen = true;
             }
+            Ev::Reply(mut stream) => {
+                let msg = self.layout_msg();
+                let _ = writeln!(stream, "{}", serde_json::to_string(&msg).unwrap_or_default());
+                // stream 在这里被 drop，不进 clients。
+            }
             Ev::Report(id, params, peer) => self.handle_report(id, params, peer),
             Ev::Pty(id, bytes) => {
                 if let Some(tab) = self.tabs.get_mut(&id) {
@@ -363,6 +374,8 @@ impl World {
             }
             ClientMsg::Detach => {}
             ClientMsg::Stop => self.exit = true,
+            // 已在 attach 线程里用 Ev::Reply 回过；已注册的 client 再发就忽略。
+            ClientMsg::List => {}
         }
     }
 
@@ -566,12 +579,17 @@ impl World {
     }
 
     fn push_layout(&mut self) {
-        self.send(&ServerMsg::Layout {
+        let msg = self.layout_msg();
+        self.send(&msg);
+    }
+
+    fn layout_msg(&self) -> ServerMsg {
+        ServerMsg::Layout {
             cards: self.cards(),
             sidebar_visible: self.layout.sidebar_visible,
             sidebar_width: self.layout.sidebar_width,
             focused: self.focused().unwrap_or(0),
-        });
+        }
     }
 
     fn push_screen(&mut self) {
@@ -981,12 +999,18 @@ fn session_from_trace_file(path: &Path) -> Option<String> {
 }
 
 pub fn ensure_server(dir: &Path) -> Result<(), String> {
+    let bin = std::env::current_exe().map_err(|e| e.to_string())?;
+    ensure_server_at(dir, &bin)
+}
+
+/// bin 要由调用方给明确路径。`pi-dock update` 换掉自身二进制后，current_exe() 会返回
+/// `… (deleted)`，拿它 exec 根本起不了 daemon。
+pub fn ensure_server_at(dir: &Path, bin: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let sock = dir.join(SOCK_NAME);
     if sock.exists() && UnixStream::connect(&sock).is_ok() {
         return Ok(());
     }
-    let bin = std::env::current_exe().map_err(|e| e.to_string())?;
     // setsid before exec so closing the UI terminal does not SIGHUP the daemon.
     let mut cmd = Command::new("setsid");
     cmd.arg(bin).arg("--server").env("PI_DOCK_DIR", dir);

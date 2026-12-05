@@ -7,6 +7,7 @@ pub mod osc;
 pub mod proto;
 pub mod screen;
 pub mod ui;
+pub mod update;
 
 use std::path::PathBuf;
 

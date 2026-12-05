@@ -38,6 +38,8 @@ pub enum ClientMsg {
     Sidebar { visible: bool, width: u16 },
     Detach,
     Stop,
+    /// 只要一份当前 cards，不注册成 client、不改 pane 尺寸。给 `pi-dock update` 用。
+    List,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

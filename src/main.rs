@@ -1,4 +1,4 @@
-use pi_dock::{daemon, dock_dir, import_herdr, layout, ui};
+use pi_dock::{daemon, dock_dir, import_herdr, layout, ui, update};
 use std::io::Write;
 use std::process::ExitCode;
 
@@ -19,10 +19,11 @@ fn dispatch() -> Result<(), String> {
         Some("stop") => stop(),
         Some("install-hook") => install_hook(),
         Some("uninstall-hook") => uninstall_hook(),
+        Some("update") => update::run(args.any(|a| a == "--yes")),
         Some("import-herdr") => import(args.any(|a| a == "--yes")),
         Some("-h") | Some("--help") => {
             println!(
-                "pi-dock\n  打开界面，没有 daemon 时拉起它\n  stop\n  install-hook    装 pi 扩展，让会话自己报路径（需重启 daemon）\n  uninstall-hook\n  import-herdr --yes   停掉 Herdr，把 session.json 写成 layout\n\n界面里 Ctrl+b c 新建终端。在里面自己运行 pi，例如 pi --ssh 170-container:/data/jax"
+                "pi-dock\n  打开界面，没有 daemon 时拉起它\n  stop\n  install-hook    装 pi 扩展，让会话自己报路径（需重启 daemon）\n  update [--yes]  重新构建→换二进制→重启 daemon（有 tab 在跑会先拦一下）\n  uninstall-hook\n  import-herdr --yes   停掉 Herdr，把 session.json 写成 layout\n\n界面里 Ctrl+b c 新建终端。在里面自己运行 pi，例如 pi --ssh 170-container:/data/jax"
             );
             Ok(())
         }
