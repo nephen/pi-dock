@@ -2,12 +2,14 @@ use crate::jsonl::{self, Summary};
 use crate::layout::{self, Layout};
 use crate::osc::{self, Seen, StatusState, Watch};
 use crate::proto::{Card, ClientMsg, Inbound, ReportParams, ScreenRow, ServerMsg};
+use crate::pty;
 use crate::screen;
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -37,9 +39,9 @@ enum Ev {
 
 struct PtyTab {
     id: u64,
-    master: Box<dyn MasterPty + Send>,
-    child: Box<dyn Child + Send + Sync>,
-    writer: Box<dyn Write + Send>,
+    master: OwnedFd,
+    pid: u32,
+    writer: File,
     parser: vt100::Parser,
     watch: Watch,
     state: String,
@@ -214,28 +216,27 @@ impl World {
     }
 
     fn spawn_existing(&mut self, id: u64, cwd: String, session: Option<String>) -> Result<(), String> {
-        let pty = native_pty_system();
         let (cols, rows) = self.pane;
-        let pair = pty
-            .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
-            .map_err(|e| e.to_string())?;
-        let mut cmd = CommandBuilder::new(user_shell());
-        if Path::new(&cwd).is_dir() {
-            cmd.cwd(&cwd);
-        }
-        cmd.env("PI_PROGRAM_STATUS", "1");
-        cmd.env("TERM", "xterm-256color");
+        let pty = pty::open(cols, rows)?;
+        let mut env: BTreeMap<String, String> = std::env::vars().collect();
+        env.insert("PI_PROGRAM_STATUS".into(), "1".into());
+        env.insert("TERM".into(), "xterm-256color".into());
         // 自带 hook（pi-dock install-hook 写的 pi 扩展）：看到这三个变量就会把会话
         // 文件路径报回来。不依赖 herdr 装的那份扩展。
-        cmd.env("PI_DOCK_ENV", "1");
-        cmd.env("PI_DOCK_PANE_ID", format!("tab-{id}"));
+        env.insert("PI_DOCK_ENV".into(), "1".into());
+        env.insert("PI_DOCK_PANE_ID".into(), format!("tab-{id}"));
         if let Some(dir) = self.path.parent() {
-            cmd.env("PI_DOCK_SOCKET_PATH", dir.join(SOCK_NAME));
+            env.insert(
+                "PI_DOCK_SOCKET_PATH".into(),
+                dir.join(SOCK_NAME).to_string_lossy().into_owned(),
+            );
         }
-        let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
-        drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-        let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let cwd_dir = if Path::new(&cwd).is_dir() { Some(PathBuf::from(&cwd)) } else { None };
+        let pid = pty::spawn(&pty, &[user_shell()], cwd_dir.as_deref(), &env)?;
+        let mut reader = pty::dup_file(pty.master.as_raw_fd())?;
+        let mut writer = pty::dup_file(pty.master.as_raw_fd())?;
+        let master = pty.master;
+        drop(pty.slave);
         if let Some(path) = session.as_deref().filter(|path| Path::new(path).is_file()) {
             let line = format!("{} --session {}\n", shell_arg(&pi_bin()), shell_arg(path));
             let _ = writer.write_all(line.as_bytes());
@@ -265,8 +266,8 @@ impl World {
             id,
             PtyTab {
                 id,
-                master: pair.master,
-                child,
+                master,
+                pid,
                 writer,
                 parser: vt100::Parser::new(rows, cols, 0),
                 watch: Watch::new(),
@@ -406,7 +407,7 @@ impl World {
         if cur_rows == rows && cur_cols == cols {
             return;
         }
-        let _ = tab.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+        let _ = pty::resize(tab.master.as_raw_fd(), cols, rows);
         tab.parser.set_size(rows, cols);
     }
 
@@ -414,18 +415,17 @@ impl World {
         let Some(id) = self.focused() else {
             return;
         };
-        if let Some(mut tab) = self.tabs.remove(&id) {
-            if let Some(pid) = tab.child.process_id() {
-                unsafe { libc::kill(pid as i32, libc::SIGHUP) };
-            }
+        if let Some(tab) = self.tabs.remove(&id) {
+            let pid = tab.pid;
+            unsafe { libc::kill(pid as i32, libc::SIGHUP) };
             let start = Instant::now();
             while start.elapsed() < Duration::from_millis(400) {
-                if matches!(tab.child.try_wait(), Ok(Some(_))) {
+                if !pty::alive(pid) {
                     break;
                 }
                 thread::sleep(Duration::from_millis(40));
             }
-            let _ = tab.child.kill();
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
         }
         self.order.retain(|x| *x != id);
         self.layout.tabs.retain(|t| t.id != id);
@@ -435,6 +435,7 @@ impl World {
     }
 
     fn scan(&mut self) {
+        pty::reap_children();
         let now = Instant::now();
         let ids: Vec<u64> = self.order.clone();
         for id in ids {
@@ -455,7 +456,7 @@ impl World {
 
     /// hook 上报：会话路径以扩展报的为准。只接受该 tab 进程树里发来的连接。
     fn handle_report(&mut self, id: u64, params: ReportParams, peer: u32) {
-        let Some(shell_pid) = self.tabs.get(&id).and_then(|t| t.child.process_id()) else {
+        let Some(shell_pid) = self.tabs.get(&id).map(|t| t.pid) else {
             return;
         };
         if !is_descendant(peer, shell_pid) {
@@ -491,7 +492,7 @@ impl World {
         if trusted && self.layout.tabs.iter().find(|t| t.id == id).is_some_and(hook_owns_session) {
             return; // hook 活着且报了路径，不再从 /proc 猜
         }
-        let Some(pid) = self.tabs.get(&id).and_then(|t| t.child.process_id()) else {
+        let Some(pid) = self.tabs.get(&id).map(|t| t.pid) else {
             return;
         };
         let Some(path) = session_of_tree(pid) else {

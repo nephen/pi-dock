@@ -5,6 +5,7 @@ pub mod jsonl;
 pub mod layout;
 pub mod osc;
 pub mod proto;
+pub mod pty;
 pub mod screen;
 pub mod ui;
 pub mod update;
