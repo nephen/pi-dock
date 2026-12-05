@@ -169,17 +169,14 @@ impl World {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         match serde_json::from_str::<Inbound>(line.trim_end()) {
-                            Ok(Inbound::Op(ClientMsg::Attach { cols, rows })) => {
+                            // 发 op 的是 client（第一条往往就是 resize，不是 attach），
+                            // 发 method 的是 hook。只按这个区分，别绑具体 op。
+                            Ok(Inbound::Op(msg)) => {
                                 if let Some(w) = write.take() {
                                     if tx.send(Ev::BecomeClient(w)).is_err() {
                                         break;
                                     }
                                 }
-                                if tx.send(Ev::Msg(ClientMsg::Attach { cols, rows })).is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(Inbound::Op(msg)) => {
                                 if tx.send(Ev::Msg(msg)).is_err() {
                                     break;
                                 }
