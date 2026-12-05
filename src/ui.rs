@@ -1,3 +1,5 @@
+use base64::Engine;
+
 use crate::proto::{Card, ClientMsg, Paint, ScreenRow, ServerMsg};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use crossterm::execute;
@@ -30,6 +32,9 @@ struct View {
     selecting: Option<((u16, u16), (u16, u16), bool)>,
     selection: Option<(u16, u16, u16, u16)>,
     debug_mouse: String,
+    /// 复制结果的提示，几秒后自动消失。
+    status: String,
+    status_at: Option<std::time::Instant>,
     renaming: bool,
     rename_buf: String,
     new_tab: bool,
@@ -58,6 +63,8 @@ impl View {
             selecting: None,
             selection: None,
             debug_mouse: String::new(),
+            status: String::new(),
+            status_at: None,
             renaming: false,
             rename_buf: String::new(),
             new_tab: false,
@@ -250,7 +257,7 @@ fn on_mouse(
                                 if moved {
                                     let area = norm(anchor, end);
                                     let shifted = shift_area(area, side);
-                                    copy_text(&selected_text(&view.rows, shifted));
+                                    report_copy(view, copy_text(&selected_text(&view.rows, shifted)));
                                     view.selection = Some(area);
                                 }
                             }
@@ -272,7 +279,7 @@ fn on_mouse(
                                     if let Some((anchor, end, moved)) = view.selecting.take() {
                                         if moved {
                                             let area = norm(anchor, end);
-                                            copy_text(&selected_text(&view.rows, shift_area(area, side)));
+                                            report_copy(view, copy_text(&selected_text(&view.rows, shift_area(area, side))));
                                             view.selection = Some(area);
                                         }
                                     }
@@ -852,6 +859,12 @@ fn draw(f: &mut ratatui::Frame, view: &mut View) {
             Paragraph::new(view.debug_mouse.clone()).style(Style::default().fg(Color::Black).bg(Color::Yellow)),
             rect,
         );
+    } else if !view.status.is_empty() && view.status_at.is_some_and(|at| at.elapsed() < Duration::from_secs(4)) {
+        let rect = Rect::new(side, area.height.saturating_sub(1), area.width.saturating_sub(side), 1);
+        f.render_widget(
+            Paragraph::new(view.status.clone()).style(Style::default().fg(Color::Black).bg(Color::Rgb(137, 180, 250))),
+            rect,
+        );
     }
     if !view.hide_cursor && !view.rows.is_empty() && !view.help {
         let x = pane.x + view.cursor[0].min(pane.width.saturating_sub(1));
@@ -1044,22 +1057,78 @@ fn slice_row(runs: &[Paint], from: u16, to: u16) -> String {
     out.trim_end().to_string()
 }
 
-fn copy_text(text: &str) {
+fn report_copy(view: &mut View, result: Result<String, String>) {
+    view.status = result.unwrap_or_else(|err| err);
+    view.status_at = Some(std::time::Instant::now());
+}
+
+pub fn copy_text(text: &str) -> Result<String, String> {
     if text.is_empty() {
-        return;
+        return Err("没选中内容".into());
     }
-    if let Ok(mut child) = std::process::Command::new("wl-copy")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
+    // 1) OSC 52：零依赖，让外层终端写剪贴板（herdr 也走这条路）。
+    let b64 = base64::engine::general_purpose::STANDARD_NO_PAD.encode(text.as_bytes());
+    let osc_ok = {
+        let mut out = std::io::stdout();
+        out.write_all(format!("\x1b]52;c;{b64}\x07").as_bytes())
+            .and_then(|_| out.flush())
+            .is_ok()
+    };
+    // 2) 本地工具兜底。WSL2 里 wl-copy/xclip 常常根本没装，只有 clip.exe。
+    let tool = copy_via_tool(text);
+    match (osc_ok, tool) {
+        (true, Some(t)) => Ok(format!("已复制 {} 字（OSC 52 + {t}）", text.chars().count())),
+        (true, None) => Ok(format!("已复制 {} 字（OSC 52，由外层终端写入）", text.chars().count())),
+        (false, Some(t)) => Ok(format!("已复制 {} 字（{t}）", text.chars().count())),
+        (false, None) => Err("复制失败：终端不支持 OSC 52，本机也没有可用的剪贴板工具".into()),
+    }
+}
+
+/// 本地剪贴板工具兜底。
+///
+/// 不用 `clip.exe`：中文 Windows 上它按 ANSI(GBK) 解释输入字节，UTF-8 喂进去读回来是
+/// `UTF8璺緞-娴嬭瘯`；喂 UTF-16LE+BOM 也会把 BOM 当字符。实测可靠的是 powershell 的
+/// `Set-Clipboard`，配 `[Console]::InputEncoding=UTF8` 从 stdin 收 UTF-8。
+fn copy_via_tool(text: &str) -> Option<&'static str> {
+    const POWERSHELL_CMD: &str = "[Console]::InputEncoding=[System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())";
+    for tool in ["wl-copy", "xclip", "xsel", "powershell.exe"] {
+        if !which(tool) {
+            continue;
+        }
+        let args: Vec<&str> = match tool {
+            "wl-copy" => vec![],
+            "xclip" => vec!["-selection", "clipboard"],
+            "xsel" => vec!["--clipboard", "--input"],
+            _ => vec!["-NoProfile", "-Command", POWERSHELL_CMD],
+        };
+        let mut child = match std::process::Command::new(tool)
+            .args(&args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
         if let Some(stdin) = child.stdin.as_mut() {
             let _ = stdin.write_all(text.as_bytes());
         }
-        drop(child.stdin.take());
-        let _ = child.wait();
+        if child.stdin.take().is_some() && child.wait().map(|s| s.success()).unwrap_or(false) {
+            return Some(tool);
+        }
     }
+    None
+}
+
+pub fn which(tool: &str) -> bool {
+    // 不能用 `tool --help` 探测：clip.exe 会把 --help 当输入写进剪贴板。
+    if tool.contains('/') {
+        return std::path::Path::new(tool).is_file();
+    }
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(tool).is_file()))
+        .unwrap_or(false)
 }
 
 fn prefix_bar() -> Paragraph<'static> {
