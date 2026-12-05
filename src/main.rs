@@ -17,10 +17,12 @@ fn dispatch() -> Result<(), String> {
     match args.next().as_deref() {
         Some("--server") => daemon::run_server(&dock_dir()),
         Some("stop") => stop(),
+        Some("install-hook") => install_hook(),
+        Some("uninstall-hook") => uninstall_hook(),
         Some("import-herdr") => import(args.any(|a| a == "--yes")),
         Some("-h") | Some("--help") => {
             println!(
-                "pi-dock\n  打开界面，没有 daemon 时拉起它\n  stop\n  import-herdr --yes   停掉 Herdr，把 session.json 写成 layout\n\n界面里 Ctrl+b c 新建终端。在里面自己运行 pi，例如 pi --ssh 170-container:/data/jax"
+                "pi-dock\n  打开界面，没有 daemon 时拉起它\n  stop\n  install-hook    装 pi 扩展，让会话自己报路径（需重启 daemon）\n  uninstall-hook\n  import-herdr --yes   停掉 Herdr，把 session.json 写成 layout\n\n界面里 Ctrl+b c 新建终端。在里面自己运行 pi，例如 pi --ssh 170-container:/data/jax"
             );
             Ok(())
         }
@@ -70,6 +72,26 @@ fn stop() -> Result<(), String> {
         Ok(())
     } else {
         Err("daemon 没在跑".into())
+    }
+}
+
+fn install_hook() -> Result<(), String> {
+    let (path, wrote) = pi_dock::hook::install()?;
+    println!("{}: {}", if wrote { "已安装" } else { "已是最新" }, path.display());
+    println!("新开的 tab 才会拿到上报；已在跑的 daemon 需要 pi-dock stop 后重开。");
+    Ok(())
+}
+
+fn uninstall_hook() -> Result<(), String> {
+    match pi_dock::hook::uninstall()? {
+        Some(path) => {
+            println!("已删除 {}", path.display());
+            Ok(())
+        }
+        None => {
+            println!("没装过，无需删除");
+            Ok(())
+        }
     }
 }
 

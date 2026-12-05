@@ -23,10 +23,13 @@ use std::time::{Duration, Instant, SystemTime};
 const SOCK_NAME: &str = "pi-dock.sock";
 const LOCK_NAME: &str = "pi-dock.lock";
 const LAYOUT_NAME: &str = "layout.json";
+/// 最近这段时间里 hook 报过，才让 /proc 扫描下岗；过期就重新扫。
+const REPORT_TRUST: Duration = Duration::from_secs(600);
 
 enum Ev {
     Msg(ClientMsg),
-    Report(u64, ReportParams),
+    BecomeClient(UnixStream),
+    Report(u64, ReportParams, u32),
     Pty(u64, Vec<u8>),
     PtyEof(u64),
 }
@@ -39,8 +42,8 @@ struct PtyTab {
     parser: vt100::Parser,
     watch: Watch,
     state: String,
-    /// agent hook 报过状态后为 true：不再用屏幕 OSC 猜状态和标题。
-    hook_led: bool,
+    /// 最后一次收到这个 tab 里 pi 上报的时刻。超过时效就重新启用 /proc 扫描。
+    last_report: Option<Instant>,
     summary: Summary,
     mtime: Option<SystemTime>,
     summary_len: u64,
@@ -149,29 +152,43 @@ impl World {
         let Ok(read) = stream.try_clone() else {
             return;
         };
+        let Ok(write) = stream.try_clone() else {
+            return;
+        };
+        // 对端 pid 用 SO_PEERCRED 拿，同用户外部进程伪不了。herdr 用 hook authority
+        // 字符串，这里直接校进程树。
+        let peer = peer_pid(&stream).unwrap_or(0);
         let tx = self.tx.clone();
         thread::spawn(move || {
             let mut lines = BufReader::new(read);
             let mut line = String::new();
+            let mut write = Some(write);
             loop {
                 line.clear();
                 match lines.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         match serde_json::from_str::<Inbound>(line.trim_end()) {
+                            Ok(Inbound::Op(ClientMsg::Attach { cols, rows })) => {
+                                if let Some(w) = write.take() {
+                                    if tx.send(Ev::BecomeClient(w)).is_err() {
+                                        break;
+                                    }
+                                }
+                                if tx.send(Ev::Msg(ClientMsg::Attach { cols, rows })).is_err() {
+                                    break;
+                                }
+                            }
                             Ok(Inbound::Op(msg)) => {
                                 if tx.send(Ev::Msg(msg)).is_err() {
                                     break;
                                 }
                             }
-                            Ok(Inbound::Report(report))
-                                if report.method == "pane.report_agent"
-                                    || report.method == "pane.report_agent_session" =>
-                            {
+                            Ok(Inbound::Report(report)) if report.method == "pi_dock.report_session" => {
                                 let Some(id) = pane_id_to_tab(&report.params.pane_id) else {
                                     continue;
                                 };
-                                if tx.send(Ev::Report(id, report.params)).is_err() {
+                                if tx.send(Ev::Report(id, report.params, peer)).is_err() {
                                     break;
                                 }
                             }
@@ -181,9 +198,6 @@ impl World {
                 }
             }
         });
-        self.clients.push(stream);
-        self.dirty_layout = true;
-        self.dirty_screen = true;
     }
 
     fn spawn(&mut self, cwd: String, session: Option<String>, args: Vec<String>) -> Result<(), String> {
@@ -208,13 +222,12 @@ impl World {
         }
         cmd.env("PI_PROGRAM_STATUS", "1");
         cmd.env("TERM", "xterm-256color");
-        // 直接复用已装的 herdr hook（~/.pi/agent/extensions/herdr-agent-state.ts）：
-        // 它只要看到这三个变量，就会把会话文件路径和 working/idle/blocked 状态发到我们的
-        // socket，比扫 /proc 猜路径和剥屏幕猜状态可靠。
-        cmd.env("HERDR_ENV", "1");
-        cmd.env("HERDR_PANE_ID", format!("tab-{id}"));
+        // 自带 hook（pi-dock install-hook 写的 pi 扩展）：看到这三个变量就会把会话
+        // 文件路径报回来。不依赖 herdr 装的那份扩展。
+        cmd.env("PI_DOCK_ENV", "1");
+        cmd.env("PI_DOCK_PANE_ID", format!("tab-{id}"));
         if let Some(dir) = self.path.parent() {
-            cmd.env("HERDR_SOCKET_PATH", dir.join(SOCK_NAME));
+            cmd.env("PI_DOCK_SOCKET_PATH", dir.join(SOCK_NAME));
         }
         let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
         drop(pair.slave);
@@ -255,7 +268,7 @@ impl World {
                 parser: vt100::Parser::new(rows, cols, 0),
                 watch: Watch::new(),
                 state: "idle".into(),
-                hook_led: false,
+                last_report: None,
                 summary: empty_summary(),
                 mtime: None,
                 summary_len: 0,
@@ -271,7 +284,12 @@ impl World {
     fn on_event(&mut self, ev: Ev) {
         match ev {
             Ev::Msg(msg) => self.handle(msg),
-            Ev::Report(id, params) => self.handle_report(id, params),
+            Ev::BecomeClient(stream) => {
+                self.clients.push(stream);
+                self.dirty_layout = true;
+                self.dirty_screen = true;
+            }
+            Ev::Report(id, params, peer) => self.handle_report(id, params, peer),
             Ev::Pty(id, bytes) => {
                 if let Some(tab) = self.tabs.get_mut(&id) {
                     let events = tab.watch.feed(&bytes);
@@ -310,9 +328,7 @@ impl World {
             ClientMsg::Input { data } => {
                 if let Some(id) = self.focused() {
                     if let Some(tab) = self.tabs.get_mut(&id) {
-                        if !tab.hook_led {
-                            tab.state = osc::after_input(&tab.state).to_string();
-                        }
+                        tab.state = osc::after_input(&tab.state).to_string();
                         let _ = tab.writer.write_all(data.as_bytes());
                         self.dirty_layout = true;
                     }
@@ -427,8 +443,14 @@ impl World {
         }
     }
 
-    /// hook 上报：会话路径和状态以上报为准，不再靠猜。
-    fn handle_report(&mut self, id: u64, params: ReportParams) {
+    /// hook 上报：会话路径以扩展报的为准。只接受该 tab 进程树里发来的连接。
+    fn handle_report(&mut self, id: u64, params: ReportParams, peer: u32) {
+        let Some(shell_pid) = self.tabs.get(&id).and_then(|t| t.child.process_id()) else {
+            return;
+        };
+        if !is_descendant(peer, shell_pid) {
+            return; // 不是这个 tab 的子孙进程发的，当伪造丢掉
+        }
         let mut fresh = false;
         if let Some(meta) = self.layout.tabs.iter_mut().find(|t| t.id == id) {
             if !seq_is_fresh(params.seq, meta.last_seq) {
@@ -446,19 +468,18 @@ impl World {
             self.dirty_layout = true;
         }
         if let Some(tab) = self.tabs.get_mut(&id) {
-            tab.hook_led = true;
-            if let Some(state) = params.state {
-                if tab.state != state {
-                    tab.state = state;
-                    self.dirty_layout = true;
-                }
-            }
+            tab.last_report = Some(Instant::now());
         }
     }
 
     fn discover(&mut self, id: u64) {
-        if self.layout.tabs.iter().find(|t| t.id == id).is_some_and(hook_owns_session) {
-            return; // hook 报了会话路径，不再从 /proc 猜
+        let trusted = self
+            .tabs
+            .get(&id)
+            .and_then(|t| t.last_report)
+            .is_some_and(|at| at.elapsed() < REPORT_TRUST);
+        if trusted && self.layout.tabs.iter().find(|t| t.id == id).is_some_and(hook_owns_session) {
+            return; // hook 活着且报了路径，不再从 /proc 猜
         }
         let Some(pid) = self.tabs.get(&id).and_then(|t| t.child.process_id()) else {
             return;
@@ -532,8 +553,7 @@ impl World {
                     .manual_name
                     .clone()
                     .filter(|s| !s.is_empty())
-                    .or_else(|| osc::useful_title(&meta.auto_title))
-                    .or_else(|| osc::useful_title(&tab.summary.session_name))
+                    .or_else(|| card_name(&meta.auto_title, &tab.summary.session_name, tab.last_report.is_some()))
                     .unwrap_or_else(|| id.to_string());
                 let summary = if tab.summary.last_user.is_empty() { "新会话".into() } else { tab.summary.last_user.clone() };
                 Some(Card {
@@ -607,9 +627,6 @@ fn apply_events(tab: &mut PtyTab, events: &[Seen], layout: &mut Layout) -> bool 
                 }
             }
             Seen::Status(state) => {
-                if tab.hook_led {
-                    continue;
-                }
                 tab.state = match state {
                     StatusState::Clear => "idle".into(),
                     other => other.as_str().into(),
@@ -617,9 +634,6 @@ fn apply_events(tab: &mut PtyTab, events: &[Seen], layout: &mut Layout) -> bool 
                 dirty = true;
             }
             Seen::PromptStart => {
-                if tab.hook_led {
-                    continue;
-                }
                 let next = osc::after_prompt(&tab.state).to_string();
                 if next != tab.state {
                     tab.state = next;
@@ -675,7 +689,7 @@ fn split_args(raw: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{hook_owns_session, pane_id_to_tab, seq_is_fresh, shell_arg, shell_quote, split_args};
+    use super::{card_name, hook_owns_session, is_descendant, pane_id_to_tab, parent_of, peer_pid, seq_is_fresh, shell_arg, shell_quote, split_args};
     use crate::proto::{ClientMsg, Inbound};
 
     #[test]
@@ -699,26 +713,43 @@ mod tests {
     #[test]
     fn parses_hook_reports() {
         // 真实 payload 形状，由 ~/.pi/agent/extensions/herdr-agent-state.ts 发出
-        let line = r#"{"id":"herdr:pi:1700000000000:abc","method":"pane.report_agent","params":{"pane_id":"tab-7","source":"herdr:pi","agent":"pi","state":"working","message":null,"seq":1700000000001001,"agent_session_path":"/root/.pi/agent/sessions/--root--/x.jsonl","resume_argv":null}}"#;
+        let line = r#"{"method":"pi_dock.report_session","params":{"pane_id":"tab-7","seq":1700000000001001,"reason":"resume","agent_session_path":"/root/.pi/agent/sessions/--root--/x.jsonl"}}"#;
         let inbound: Inbound = serde_json::from_str(line).unwrap();
         match inbound {
             Inbound::Report(r) => {
-                assert_eq!(r.method, "pane.report_agent");
+                assert_eq!(r.method, "pi_dock.report_session");
                 assert_eq!(r.params.pane_id, "tab-7");
                 assert_eq!(pane_id_to_tab(&r.params.pane_id), Some(7));
-                assert_eq!(r.params.state.as_deref(), Some("working"));
                 assert_eq!(r.params.seq, Some(1700000000001001));
+                assert!(r.params.agent_session_path.as_deref().unwrap().ends_with("x.jsonl"));
             }
             other => panic!("hook 上报被当成 client 消息: {other:?}"),
         }
-        let session = r#"{"method":"pane.report_agent_session","params":{"pane_id":"tab-3","agent":"pi","seq":42,"agent_session_path":"/tmp/a.jsonl"}}"#;
-        match serde_json::from_str::<Inbound>(session).unwrap() {
-            Inbound::Report(r) => {
-                assert_eq!(r.params.agent_session_path.as_deref(), Some("/tmp/a.jsonl"));
-                assert_eq!(r.params.state, None);
-            }
-            _ => panic!("report_agent_session 解析失败"),
+        let no_path = r#"{"method":"pi_dock.report_session","params":{"pane_id":"tab-3","seq":42}}"#;
+        match serde_json::from_str::<Inbound>(no_path).unwrap() {
+            Inbound::Report(r) => assert!(r.params.agent_session_path.is_none()),
+            _ => panic!("没路径的上报解析失败"),
         }
+    }
+
+    #[test]
+    fn card_name_prefers_the_session_name_once_the_hook_talks() {
+        // OSC 标题带 spinner，jsonl 里的会话名不带。
+        assert_eq!(card_name("⠸ 安装 pi-dock", "重写 herdr", true).as_deref(), Some("重写 herdr"));
+        assert_eq!(card_name("⠸ 安装 pi-dock", "", true).as_deref(), Some("安装 pi-dock"));
+        assert_eq!(card_name("⠸ 安装 pi-dock", "重写 herdr", false).as_deref(), Some("安装 pi-dock"));
+    }
+
+    #[test]
+    fn peer_pid_and_process_tree_checks_work() {
+        let me = std::process::id();
+        let dad = parent_of(me).expect("读不到自己的父进程");
+        assert!(is_descendant(me, me));
+        assert!(is_descendant(me, dad));
+        assert!(!is_descendant(me, u32::MAX));
+        assert!(!is_descendant(0, dad), "拿不到对端 pid 时当伪造丢");
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(peer_pid(&a), Some(me));
     }
 
     #[test]
@@ -754,6 +785,53 @@ mod tests {
         assert_eq!(split_args("--ssh 170-container:/data/jax"), vec!["--ssh", "170-container:/data/jax"]);
         assert_eq!(split_args("--ssh '170 container:/data/jax'"), vec!["--ssh", "170 container:/data/jax"]);
     }
+}
+
+/// 卡片名：hook 报过会话时，jsonl 里的会话名比 OSC 标题靠谱（标题带 spinner）。
+fn card_name(auto_title: &str, session_name: &str, from_hook: bool) -> Option<String> {
+    let title = osc::useful_title(auto_title);
+    let named = osc::useful_title(session_name);
+    if from_hook { named.or(title) } else { title.or(named) }
+}
+
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    (rc == 0 && cred.pid > 0).then_some(cred.pid as u32)
+}
+
+fn parent_of(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm 可以含空格和括号，取最后一个 ')' 之后的字段。
+    let rest = stat.rsplit_once(')')?.1;
+    rest.split_whitespace().nth(1).and_then(|p| p.parse().ok())
+}
+
+/// pid 是否长在 root 的子树里（hook 跑在 pane 的 pi 进程里，必然是 shell 的子孙）。
+fn is_descendant(pid: u32, root: u32) -> bool {
+    let mut cur = pid;
+    for _ in 0..32 {
+        if cur == root {
+            return true;
+        }
+        if cur <= 1 {
+            return false;
+        }
+        match parent_of(cur) {
+            Some(dad) => cur = dad,
+            None => return false,
+        }
+    }
+    false
 }
 
 /// hook 报过会话路径才让 /proc 扫描下岗。只报状态不报路径时（新会话在第一条消息

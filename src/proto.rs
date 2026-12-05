@@ -47,8 +47,8 @@ pub enum ScreenRow {
     Plain(String),
 }
 
-/// 已装的 agent hook（herdr 写的 `~/.pi/agent/extensions/herdr-agent-state.ts`）直接往同一个
-/// socket 写 `{"method": ..., "params": {...}}`，和 client 的 `{"op": ...}` 并存。
+/// 已装的 pi 扩展（`pi-dock install-hook` 写的 pi-dock-agent-state.ts）往同一个 socket 写
+/// `{"method":"pi_dock.report_session", ...}`，和 client 的 `{"op": ...}` 并存。
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum Inbound {
@@ -63,13 +63,11 @@ pub struct ReportMsg {
     pub params: ReportParams,
 }
 
-/// hook 还带 source / agent / message / session_start_source / resume_argv，pi-dock 不关心。
+/// 状态不在这里报：pi 自己会用 OSC 7501 把 working/blocked/done/error 打到终端流里。
 #[derive(Debug, Default, Deserialize)]
 pub struct ReportParams {
     #[serde(default)]
     pub pane_id: String,
-    #[serde(default)]
-    pub state: Option<String>,
     #[serde(default)]
     pub seq: Option<u64>,
     #[serde(default)]
