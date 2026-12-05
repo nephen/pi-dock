@@ -1090,22 +1090,27 @@ pub fn copy_text(text: &str) -> Result<String, String> {
     if text.is_empty() {
         return Err("没选中内容".into());
     }
-    // 1) OSC 52：零依赖，让外层终端写剪贴板（herdr 也走这条路）。
-    let b64 = base64::engine::general_purpose::STANDARD_NO_PAD.encode(text.as_bytes());
-    let osc_ok = {
+    // 1) OSC 52：只在 stdout 真的是终端时发。往管道/非终端里写 OSC 序列会被当普通
+    // 文本打印出来，把输出搅乱（实测 Windows Terminal 就不执行它）。
+    let osc_ok = stdout_is_tty() && {
+        let b64 = base64::engine::general_purpose::STANDARD_NO_PAD.encode(text.as_bytes());
         let mut out = std::io::stdout();
         out.write_all(format!("\x1b]52;c;{b64}\x07").as_bytes())
             .and_then(|_| out.flush())
             .is_ok()
     };
-    // 2) 本地工具兜底。WSL2 里 wl-copy/xclip 常常根本没装，只有 clip.exe。
+    // 2) 本地工具兜底。WSL2 里 wl-copy/xclip 常常根本没装，只有 powershell.exe。
+    //    工具写成功了就以工具为准报：OSC 52 能不能真落剪贴板我们无从知道（终端可能不执行）。
     let tool = copy_via_tool(text);
-    match (osc_ok, tool) {
-        (true, Some(t)) => Ok(format!("已复制 {} 字（OSC 52 + {t}）", text.chars().count())),
-        (true, None) => Ok(format!("已复制 {} 字（OSC 52，由外层终端写入）", text.chars().count())),
-        (false, Some(t)) => Ok(format!("已复制 {} 字（{t}）", text.chars().count())),
-        (false, None) => Err("复制失败：终端不支持 OSC 52，本机也没有可用的剪贴板工具".into()),
+    match (tool, osc_ok) {
+        (Some(t), _) => Ok(format!("已复制 {} 字（{t}）", text.chars().count())),
+        (None, true) => Ok(format!("已交给外层终端 {} 字（OSC 52，能否生效取决于终端）", text.chars().count())),
+        (None, false) => Err("复制失败：终端不支持 OSC 52，本机也没有可用的剪贴板工具".into()),
     }
+}
+
+fn stdout_is_tty() -> bool {
+    unsafe { libc::isatty(1) == 1 }
 }
 
 /// 本地剪贴板工具兜底。
