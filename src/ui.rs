@@ -791,6 +791,8 @@ fn read_sock(sock: &mut std::os::unix::net::UnixStream, view: &mut View) {
 
 fn apply(view: &mut View, msg: ServerMsg) {
     match msg {
+        // 交接回包只有 `pi-dock update --handoff` 的发起者会读，UI 忽略。
+        ServerMsg::HandoffReady { .. } => {}
         ServerMsg::Layout { cards, sidebar_visible, sidebar_width, focused } => {
             view.cards = cards;
             view.sidebar_visible = sidebar_visible;

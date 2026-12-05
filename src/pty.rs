@@ -182,12 +182,12 @@ mod tests {
         env.insert("TERM".to_string(), "xterm-256color".into());
         let pid = spawn(&pty, &["/bin/sh".into(), "-c".into(), "printf hi-from-pty".into()], None, &env).unwrap();
         assert!(alive(pid));
-        drop(pty.slave); // 不关 slave，master 读不会 EOF
+        // 故意不 drop slave：slave 全关时 master 读会立刻 EIO，子进程的输出就再也读不到了。
         let mut reader = dup_file(pty.master.as_raw_fd()).unwrap();
         let mut buf = Vec::new();
         let mut chunk = [0u8; 256];
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while buf.windows(10).all(|w| w != b"hi-from-pty") && std::time::Instant::now() < deadline {
+        while !String::from_utf8_lossy(&buf).contains("hi-from-pty") && std::time::Instant::now() < deadline {
             use std::io::Read;
             match reader.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
@@ -196,6 +196,7 @@ mod tests {
         }
         assert!(String::from_utf8_lossy(&buf).contains("hi-from-pty"), "读到了 {:?}", String::from_utf8_lossy(&buf));
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        drop(pty.slave);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use pi_dock::{daemon, dock_dir, import_herdr, layout, ui, update};
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -19,11 +20,21 @@ fn dispatch() -> Result<(), String> {
         Some("stop") => stop(),
         Some("install-hook") => install_hook(),
         Some("uninstall-hook") => uninstall_hook(),
-        Some("update") => update::run(args.any(|a| a == "--yes")),
+        Some("update") => {
+            let rest: Vec<String> = args.collect();
+            let (yes, handoff) = flags(&rest);
+            update::run(yes, handoff)
+        }
+        // 内部用：新 daemon 去旧 daemon 手里领 PTY。
+        Some("--import-handoff") => {
+            let from = args.next().ok_or("--import-handoff 后面要 handoff socket 路径")?;
+            let token = args.next().ok_or("--import-handoff 后面要 token")?;
+            daemon::run_server_at(&dock_dir(), daemon::Start::Import { from: PathBuf::from(from), token })
+        }
         Some("import-herdr") => import(args.any(|a| a == "--yes")),
         Some("-h") | Some("--help") => {
             println!(
-                "pi-dock\n  打开界面，没有 daemon 时拉起它\n  stop\n  install-hook    装 pi 扩展，让会话自己报路径（需重启 daemon）\n  update [--yes]  重新构建→换二进制→重启 daemon（有 tab 在跑会先拦一下）\n  uninstall-hook\n  import-herdr --yes   停掉 Herdr，把 session.json 写成 layout\n\n界面里 Ctrl+b c 新建终端。在里面自己运行 pi，例如 pi --ssh 170-container:/data/jax"
+                "pi-dock\n  打开界面，没有 daemon 时拉起它\n  stop\n  install-hook    装 pi 扩展，让会话自己报路径（需重启 daemon）\n  update [--yes]        重新构建→换二进制→重启 daemon（有 tab 在跑会先拦一下）\n  update --handoff      同上但不打断：把 PTY 交给新 daemon\n  uninstall-hook\n  import-herdr --yes   停掉 Herdr，把 session.json 写成 layout\n\n界面里 Ctrl+b c 新建终端。在里面自己运行 pi，例如 pi --ssh 170-container:/data/jax"
             );
             Ok(())
         }
@@ -73,6 +84,25 @@ fn stop() -> Result<(), String> {
         Ok(())
     } else {
         Err("daemon 没在跑".into())
+    }
+}
+
+/// 解析开关。`args.any()` 会耗掉迭代器，连着两个 any 第二个永远是 false —— 先收集再查。
+fn flags(rest: &[String]) -> (bool, bool) {
+    (rest.iter().any(|a| a == "--yes"), rest.iter().any(|a| a == "--handoff"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flags;
+
+    #[test]
+    fn both_flags_are_seen_at_the_same_time() {
+        let v: Vec<String> = ["--handoff", "--yes"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(flags(&v), (true, true));
+        let only: Vec<String> = ["--handoff"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(flags(&only), (false, true));
+        assert_eq!(flags(&[]), (false, false));
     }
 }
 

@@ -1,3 +1,4 @@
+use crate::handoff::{self, PaneState};
 use crate::jsonl::{self, Summary};
 use crate::layout::{self, Layout};
 use crate::osc::{self, Seen, StatusState, Watch};
@@ -23,6 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 const SOCK_NAME: &str = "pi-dock.sock";
+const HANDOFF_SOCK_NAME: &str = "handoff.sock";
 const LOCK_NAME: &str = "pi-dock.lock";
 const LAYOUT_NAME: &str = "layout.json";
 /// 最近这段时间里 hook 报过，才让 /proc 扫描下岗；过期就重新扫。
@@ -32,6 +34,8 @@ enum Ev {
     Msg(ClientMsg),
     BecomeClient(UnixStream),
     Reply(UnixStream),
+    Handoff(UnixStream),
+    HandoffDone(bool),
     Report(u64, ReportParams, u32),
     Pty(u64, Vec<u8>),
     PtyEof(u64),
@@ -51,6 +55,8 @@ struct PtyTab {
     mtime: Option<SystemTime>,
     summary_len: u64,
     next_scan: Instant,
+    /// 交接期间暂停读：两边同时读同一个 PTY 会把输出瓜分开，屏幕直接花掉。
+    pause: Arc<AtomicBool>,
 }
 
 struct World {
@@ -65,37 +71,44 @@ struct World {
     dirty_layout: bool,
     dirty_screen: bool,
     exit: bool,
+    /// 交接成功时主 socket 文件已经属于新 daemon，旧的退出不能删它。
+    keep_socket: bool,
+}
+
+/// daemon 启动方式。
+pub enum Start {
+    Fresh,
+    /// 从旧 daemon 手里接 PTY，pane 里的进程不死。
+    Import { from: PathBuf, token: String },
 }
 
 pub fn run_server(dir: &Path) -> Result<(), String> {
+    run_server_at(dir, Start::Fresh)
+}
+
+pub fn run_server_at(dir: &Path, start: Start) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(dir.join(LOCK_NAME))
-        .map_err(|e| e.to_string())?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("daemon 已在运行".into());
-    }
-    std::mem::forget(lock);
-
-    let sock_path = dir.join(SOCK_NAME);
-    let _ = fs::remove_file(&sock_path);
-    let listener = UnixListener::bind(&sock_path).map_err(|e| e.to_string())?;
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-
-    let stop = Arc::new(AtomicBool::new(false));
-    {
-        let flag = stop.clone();
-        let _ = ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst));
+    // Import 模式不加 flock：锁还在旧 daemon 手里，它交完 fd 就退。
+    if matches!(start, Start::Fresh) {
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join(LOCK_NAME))
+            .map_err(|e| e.to_string())?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err("daemon 已在运行".into());
+        }
+        std::mem::forget(lock);
     }
 
+    // socket 要等交接完成之后再 bind。Import 模式下先 unlink 会在交接失败时留下
+    // 一个没人听的 stale socket，而旧 daemon 的 socket 文件已经被删掉了。
     let (tx, rx) = mpsc::channel();
     let path = dir.join(LAYOUT_NAME);
     let mut world = World {
-        layout: layout::load(&path),
+        layout: Layout::fresh(),
         path,
         tabs: HashMap::new(),
         order: Vec::new(),
@@ -106,22 +119,63 @@ pub fn run_server(dir: &Path) -> Result<(), String> {
         dirty_layout: false,
         dirty_screen: false,
         exit: false,
+        keep_socket: false,
     };
-    let specs: Vec<_> = world
-        .layout
-        .tabs
-        .iter()
-        .map(|t| (t.id, t.cwd.clone(), t.session.clone()))
-        .collect();
-    if specs.is_empty() {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/root"));
-        world.spawn(cwd.to_string_lossy().into_owned(), None, Vec::new())?;
-    } else {
-        for (id, cwd, session) in specs {
-            if let Err(err) = world.spawn_existing(id, cwd, session) {
-                eprintln!("pi-dock: 标签 {id} 没拉起来: {err}");
+    match &start {
+        Start::Fresh => {
+            world.layout = layout::load(&world.path.clone());
+            let specs: Vec<_> = world
+                .layout
+                .tabs
+                .iter()
+                .map(|t| (t.id, t.cwd.clone(), t.session.clone()))
+                .collect();
+            if specs.is_empty() {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/root"));
+                world.spawn(cwd.to_string_lossy().into_owned(), None, Vec::new())?;
+            } else {
+                for (id, cwd, session) in specs {
+                    if let Err(err) = world.spawn_existing(id, cwd, session) {
+                        eprintln!("pi-dock: 标签 {id} 没拉起来: {err}");
+                    }
+                }
             }
         }
+        Start::Import { from, token } => {
+            let mut taken: Option<(handoff::Manifest, Vec<(handoff::PaneState, OwnedFd, File, File)>)> = None;
+            handoff::import(from, token, Duration::from_secs(30), |manifest, fds| {
+                if fds.len() != manifest.panes.len() {
+                    return Err(format!("fd {} 个不等于 pane {} 个", fds.len(), manifest.panes.len()));
+                }
+                let mut rows = Vec::new();
+                for (pane, fd) in manifest.panes.iter().zip(fds) {
+                    // 在发 restored 之前把读写端都 dup 好：这一步失败就不发 ready，
+                    // 旧 daemon 会恢复读线程继续服务。
+                    let reader = pty::dup_file(fd.as_raw_fd())?;
+                    let writer = pty::dup_file(fd.as_raw_fd())?;
+                    rows.push((pane.clone(), fd, reader, writer));
+                }
+                taken = Some((manifest, rows));
+                Ok(())
+            })?;
+            let (manifest, rows) = taken.ok_or_else(|| "交接没拿到 manifest".to_string())?;
+            world.layout = manifest.layout;
+            world.pane = manifest.pane;
+            for (pane, master, reader, writer) in rows {
+                world.adopt(pane, master, reader, writer);
+            }
+        }
+    }
+
+    let sock_path = dir.join(SOCK_NAME);
+    let _ = fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).map_err(|e| e.to_string())?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let flag = stop.clone();
+        let _ = ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst));
     }
 
     while !stop.load(Ordering::SeqCst) {
@@ -146,7 +200,9 @@ pub fn run_server(dir: &Path) -> Result<(), String> {
         thread::sleep(Duration::from_millis(15));
     }
     world.persist();
-    let _ = fs::remove_file(&sock_path);
+    if !world.keep_socket {
+        let _ = fs::remove_file(&sock_path);
+    }
     Ok(())
 }
 
@@ -158,6 +214,11 @@ impl World {
         let Ok(write) = stream.try_clone() else {
             return;
         };
+        // 一次性回包用的写端（op:list / op:handoff_start）。不能和 write 共用一个
+        // take()：已注册成 client 的连接再发 list / handoff_start 会被静默吞掉。
+        let Ok(once) = stream.try_clone() else {
+            return;
+        };
         // 对端 pid 用 SO_PEERCRED 拿，同用户外部进程伪不了。herdr 用 hook authority
         // 字符串，这里直接校进程树。
         let peer = peer_pid(&stream).unwrap_or(0);
@@ -166,6 +227,7 @@ impl World {
             let mut lines = BufReader::new(read);
             let mut line = String::new();
             let mut write = Some(write);
+            let mut once = Some(once);
             loop {
                 line.clear();
                 match lines.read_line(&mut line) {
@@ -174,8 +236,13 @@ impl World {
                         match serde_json::from_str::<Inbound>(line.trim_end()) {
                             // 发 op 的是 client（第一条往往就是 resize，不是 attach），
                             // 发 method 的是 hook。只按这个区分，别绑具体 op。
+                            Ok(Inbound::Op(ClientMsg::HandoffStart)) => {
+                                if let Some(w) = once.as_mut().and_then(|s| s.try_clone().ok()) {
+                                    let _ = tx.send(Ev::Handoff(w));
+                                }
+                            }
                             Ok(Inbound::Op(ClientMsg::List)) => {
-                                if let Some(w) = write.take() {
+                                if let Some(w) = once.as_mut().and_then(|s| s.try_clone().ok()) {
                                     let _ = tx.send(Ev::Reply(w));
                                 }
                             }
@@ -233,35 +300,16 @@ impl World {
         }
         let cwd_dir = if Path::new(&cwd).is_dir() { Some(PathBuf::from(&cwd)) } else { None };
         let pid = pty::spawn(&pty, &[user_shell()], cwd_dir.as_deref(), &env)?;
-        let mut reader = pty::dup_file(pty.master.as_raw_fd())?;
-        let mut writer = pty::dup_file(pty.master.as_raw_fd())?;
         let master = pty.master;
+        let pause = Arc::new(AtomicBool::new(false));
+        let mut writer = pty::dup_file(master.as_raw_fd())?;
+        let reader = pty::dup_file(master.as_raw_fd())?;
         drop(pty.slave);
         if let Some(path) = session.as_deref().filter(|path| Path::new(path).is_file()) {
             let line = format!("{} --session {}\n", shell_arg(&pi_bin()), shell_arg(path));
             let _ = writer.write_all(line.as_bytes());
         }
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => {
-                        let _ = tx.send(Ev::PtyEof(id));
-                        break;
-                    }
-                    Ok(n) => {
-                        if tx.send(Ev::Pty(id, buf[..n].to_vec())).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        let _ = tx.send(Ev::PtyEof(id));
-                        break;
-                    }
-                }
-            }
-        });
+        start_reader(reader, pause.clone(), self.tx.clone(), id);
         self.tabs.insert(
             id,
             PtyTab {
@@ -277,6 +325,7 @@ impl World {
                 mtime: None,
                 summary_len: 0,
                 next_scan: Instant::now(),
+                pause,
             },
         );
         if !self.order.contains(&id) {
@@ -297,6 +346,29 @@ impl World {
                 let msg = self.layout_msg();
                 let _ = writeln!(stream, "{}", serde_json::to_string(&msg).unwrap_or_default());
                 // stream 在这里被 drop，不进 clients。
+            }
+            Ev::Handoff(stream) => {
+                if let Err(err) = self.begin_handoff(stream) {
+                    eprintln!("pi-dock: 交接准备失败: {err}");
+                }
+            }
+            Ev::HandoffDone(ok) => {
+                if ok {
+                    self.exit = true;
+                    self.keep_socket = true;
+                    if let Some(dir) = self.path.parent() {
+                        // handoff socket 是一次性的，成功了也要清掉，别留垃圾。
+                        let _ = fs::remove_file(dir.join(HANDOFF_SOCK_NAME));
+                    }
+                } else {
+                    // 没接住：恢复读线程继续服务，不留 handoff socket。
+                    for tab in self.tabs.values() {
+                        tab.pause.store(false, Ordering::SeqCst);
+                    }
+                    if let Some(dir) = self.path.parent() {
+                        let _ = fs::remove_file(dir.join(HANDOFF_SOCK_NAME));
+                    }
+                }
             }
             Ev::Report(id, params, peer) => self.handle_report(id, params, peer),
             Ev::Pty(id, bytes) => {
@@ -374,6 +446,8 @@ impl World {
                 self.dirty_layout = true;
             }
             ClientMsg::Detach => {}
+            // 已在 attach 线程里用 Ev::Handoff 处理；已注册 client 再发就忽略。
+            ClientMsg::HandoffStart => {}
             ClientMsg::Stop => self.exit = true,
             // 已在 attach 线程里用 Ev::Reply 回过；已注册的 client 再发就忽略。
             ClientMsg::List => {}
@@ -481,6 +555,73 @@ impl World {
         if let Some(tab) = self.tabs.get_mut(&id) {
             tab.last_report = Some(Instant::now());
         }
+    }
+
+    /// 接住旧 daemon 交来的 PTY：不 spawn，用已有 fd 和导出屏幕重建 tab。
+    fn adopt(&mut self, pane: PaneState, master: OwnedFd, reader: File, writer: File) {
+        let id = pane.id;
+        let mut parser = vt100::Parser::new(pane.rows.max(1), pane.cols.max(1), 0);
+        parser.process(replay_ansi(&pane.screen).as_bytes());
+        let pause = Arc::new(AtomicBool::new(false));
+        self.tabs.insert(
+            id,
+            PtyTab {
+                id,
+                master,
+                pid: pane.pid,
+                writer,
+                parser,
+                watch: Watch::new(),
+                state: pane.state,
+                last_report: None,
+                summary: empty_summary(),
+                mtime: None,
+                summary_len: 0,
+                next_scan: Instant::now(),
+                pause: pause.clone(),
+            },
+        );
+        if !self.order.contains(&id) {
+            self.order.push(id);
+        }
+        start_reader(reader, pause, self.tx.clone(), id);
+    }
+
+    /// 准备交接：暂停所有读线程、开 handoff socket、把 token 和路径告诉请求者，
+    /// 然后在另一个线程里阻塞等新 daemon 来领 fd。
+    fn begin_handoff(&mut self, mut stream: UnixStream) -> Result<(), String> {
+        let dir = self.path.parent().ok_or("layout 路径没有父目录")?.to_path_buf();
+        let token = random_token()?;
+        let sock = dir.join(HANDOFF_SOCK_NAME);
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).map_err(|e| format!("开 handoff socket: {e}"))?;
+        for tab in self.tabs.values() {
+            tab.pause.store(true, Ordering::SeqCst);
+        }
+        let mut panes = Vec::new();
+        let mut fds = Vec::new();
+        for id in self.order.clone() {
+            let Some(tab) = self.tabs.get(&id) else { continue };
+            let (rows, cols) = tab.parser.screen().size();
+            panes.push(PaneState {
+                id: tab.id,
+                pid: tab.pid,
+                cols,
+                rows,
+                state: tab.state.clone(),
+                screen: screen_text(&tab.parser),
+            });
+            fds.push(tab.master.as_raw_fd());
+        }
+        let manifest = handoff::Manifest { version: handoff::VERSION, layout: self.layout.clone(), pane: self.pane, panes };
+        let msg = ServerMsg::HandoffReady { sock: sock.to_string_lossy().into_owned(), token: token.clone() };
+        let _ = writeln!(stream, "{}", serde_json::to_string(&msg).unwrap_or_default());
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let ok = handoff::export(&listener, &manifest, &fds, &token, Duration::from_secs(60)).unwrap_or(false);
+            let _ = tx.send(Ev::HandoffDone(ok));
+        });
+        Ok(())
     }
 
     fn discover(&mut self, id: u64) {
@@ -889,6 +1030,69 @@ fn seq_is_fresh(seq: Option<u64>, last: u64) -> bool {
         Some(s) if s != 0 => s > last,
         _ => true,
     }
+}
+
+/// PTY 读线程。交接时靠 pause 标志停读，避免两边瓜分输出。
+fn start_reader(mut reader: File, pause: Arc<AtomicBool>, tx: Sender<Ev>, id: u64) {
+    thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            while pause.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    let _ = tx.send(Ev::PtyEof(id));
+                    break;
+                }
+                Ok(n) => {
+                    if tx.send(Ev::Pty(id, buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = tx.send(Ev::PtyEof(id));
+                    break;
+                }
+            }
+        }
+    });
+}
+
+/// 导出屏幕纯文本。vt100::Parser 的状态不可序列化，只能文本重建，代价是丢颜色。
+fn screen_text(parser: &vt100::Parser) -> Vec<String> {
+    let screen = parser.screen();
+    let (rows, cols) = screen.size();
+    (0..rows)
+        .map(|row| {
+            let mut line = String::new();
+            for col in 0..cols {
+                if let Some(cell) = screen.cell(col, row) {
+                    line.push_str(&cell.contents());
+                }
+            }
+            line.trim_end().to_string()
+        })
+        .collect()
+}
+
+fn replay_ansi(lines: &[String]) -> String {
+    let mut out = String::from("\x1b[2J\x1b[H");
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push_str("\r\n");
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn random_token() -> Result<String, String> {
+    let file = File::open("/dev/urandom").map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(file);
+    let mut buf = [0u8; 16];
+    reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn shell_quote(value: &str) -> String {

@@ -40,6 +40,8 @@ pub enum ClientMsg {
     Stop,
     /// 只要一份当前 cards，不注册成 client、不改 pane 尺寸。给 `pi-dock update` 用。
     List,
+    /// 开始交接：暂停所有读线程、开 handoff socket，等新 daemon 来领 fd。
+    HandoffStart,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,5 +94,7 @@ pub enum ServerMsg {
         mouse: bool,
         rows: Vec<ScreenRow>,
     },
+    /// 旧 daemon 已准备交接：新 daemon 拿这两个值去 import。
+    HandoffReady { sock: String, token: String },
     Bye,
 }

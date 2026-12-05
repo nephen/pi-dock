@@ -183,12 +183,20 @@ pub fn export(
         return Ok(false);
     }
     write_line(&mut stream, r#"{"op":"commit"}"#)?;
-    let ready = read_line(&mut stream, within);
-    Ok(matches!(&ready, Ok(line) if line.contains("ready")))
+    // commit 之后不回滚：新端已经拿到 fd，旧端继续读只会把输出瓜分掉。
+    // 等 ready 只是为了让旧端干净退出；超时也当作已交接。
+    let _ = read_line(&mut stream, within);
+    Ok(true)
 }
 
-/// 新 daemon 侧：连旧 daemon 取 manifest 和 master fd。
-pub fn import(sock: &Path, token: &str, within: Duration) -> Result<(Manifest, Vec<OwnedFd>), String> {
+/// 新 daemon 侧：连旧 daemon 取 manifest 和 master fd，用 build 把它们变成活的 tab。
+///
+/// `build` 失败就不发 ready —— 旧 daemon 等不到会恢复读线程继续服务，不会出现两边
+/// 同时读同一个 PTY。
+pub fn import<F>(sock: &Path, token: &str, within: Duration, build: F) -> Result<(), String>
+where
+    F: FnOnce(Manifest, Vec<OwnedFd>) -> Result<(), String>,
+{
     let mut stream = UnixStream::connect(sock).map_err(|e| format!("连 handoff socket: {e}"))?;
     write_line(&mut stream, &format!(r#"{{"token":"{token}"}}"#))?;
     let text = read_line(&mut stream, within)?;
@@ -206,13 +214,9 @@ pub fn import(sock: &Path, token: &str, within: Duration) -> Result<(Manifest, V
     if !commit.contains("commit") {
         return Err("没等到 commit".into());
     }
-    Ok((manifest, fds))
-}
-
-pub fn report_ready(sock: &Path) -> Result<(), String> {
-    // 接管完成后通知旧 daemon 退出。fd 已经在我们手里，对方关闭它的引用不影响 PTY 存活。
-    let mut stream = UnixStream::connect(sock).map_err(|e| e.to_string())?;
-    write_line(&mut stream, r#"{"op":"ready"}"#)
+    build(manifest, fds)?;
+    write_line(&mut stream, r#"{"op":"ready"}"#)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -307,7 +311,13 @@ mod tests {
             let manifest = manifest.clone();
             std::thread::spawn(move || export(&listener, &manifest, &[master_raw], "t0", Duration::from_secs(8)))
         };
-        let (got, fds) = import(&sock, "t0", Duration::from_secs(8)).unwrap();
+        let mut taken: Option<(Manifest, Vec<OwnedFd>)> = None;
+        import(&sock, "t0", Duration::from_secs(8), |m, f| {
+            taken = Some((m, f));
+            Ok(())
+        })
+        .unwrap();
+        let (got, fds) = taken.expect("build 没被调用");
         assert_eq!(got.panes[0].pid, pid);
         assert_eq!(fds.len(), 1);
 
@@ -332,6 +342,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&buf).contains("handed-over"), "交接后读不到输出: {:?}", String::from_utf8_lossy(&buf));
         assert!(crate::pty::alive(pid), "旧 master 关掉后 pane 进程不该死（pid {pid}）");
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        let _ = send.join();
         let _ = std::fs::remove_file(&sock);
         let _ = std::fs::remove_dir_all(&dir);
     }
