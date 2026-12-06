@@ -1105,14 +1105,15 @@ fn render_copy_toast(f: &mut ratatui::Frame, rect: Rect, message: &str, ok: bool
     if rect.width < 2 || rect.height < 3 {
         return;
     }
-    // 成功绿、失败红：herdr 的 toast 用绿色边框，失败再沿用绿色就是误导。
-    let green = if ok { Color::Rgb(166, 227, 161) } else { Color::Rgb(243, 139, 168) };
-    let panel = Color::Rgb(30, 32, 48);
-    let text = Color::Rgb(205, 214, 244);
+    // 底色沿用最早那版提示条的黄底黑字（用户就是靠它判断拖动有没有生效）；
+    // 失败时转红底，避免"看起来像成功"。
+    let panel = if ok { Color::Yellow } else { Color::Rgb(243, 139, 168) };
+    let edge = Color::Black; // 边框用黑色才有轮廓：黄底配黄边会糊成一块。
+    let text = Color::Black;
     // 先清格子：不清的话 toast 会和底下的 pane 内容叠在一起（help 面板踩过同一个坑）。
     clear_cells(f.buffer_mut(), rect);
     let block = Block::bordered()
-        .border_style(Style::default().fg(green))
+        .border_style(Style::default().fg(edge))
         .style(Style::default().bg(panel));
     let inner = block.inner(rect);
     f.render_widget(block, rect);
@@ -1120,7 +1121,7 @@ fn render_copy_toast(f: &mut ratatui::Frame, rect: Rect, message: &str, ok: bool
         return;
     }
     let line = Line::from(vec![
-        Span::styled("●", Style::default().fg(green).bg(panel)),
+        Span::styled("●", Style::default().fg(Color::Black).bg(panel)),
         Span::raw(" "),
         Span::styled(message.to_string(), Style::default().fg(text).bg(panel).add_modifier(Modifier::BOLD)),
     ]);
