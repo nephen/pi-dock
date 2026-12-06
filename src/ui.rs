@@ -1044,22 +1044,52 @@ fn slice_row(runs: &[Paint], from: u16, to: u16) -> String {
     out.trim_end().to_string()
 }
 
+/// 本机可用的剪贴板工具依次试一遍。原来只试 wl-copy，WSL2 上没装它，
+/// spawn 失败就静默什么都不做——框选看着生效了，剪贴板是空的。
 fn copy_text(text: &str) {
     if text.is_empty() {
         return;
     }
-    if let Ok(mut child) = std::process::Command::new("wl-copy")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
+    for tool in ["wl-copy", "xclip", "xsel", "powershell.exe"] {
+        if !tool_exists(tool) {
+            continue;
+        }
+        let args: &[&str] = match tool {
+            "xclip" => &["-selection", "clipboard"],
+            "xsel" => &["--clipboard", "--input"],
+            // 中文 Windows 上 clip.exe 按 GBK 解释字节会乱码；powershell 的 Set-Clipboard
+            // 配 UTF-8 stdin 才逐字正确。
+            "powershell.exe" => &["-NoProfile", "-Command", PS_SET_CLIPBOARD],
+            _ => &[],
+        };
+        let mut child = match std::process::Command::new(tool)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
         if let Some(stdin) = child.stdin.as_mut() {
             let _ = stdin.write_all(text.as_bytes());
         }
         drop(child.stdin.take());
-        let _ = child.wait();
+        if child.wait().map(|status| status.success()).unwrap_or(false) {
+            return;
+        }
     }
+}
+
+const PS_SET_CLIPBOARD: &str =
+    "[Console]::InputEncoding=[System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())";
+
+/// 只查 PATH 里有没有这个文件，不执行它：`clip.exe --help` 会把 --help 写进剪贴板。
+fn tool_exists(tool: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(tool).is_file()))
+        .unwrap_or(false)
 }
 
 fn prefix_bar() -> Paragraph<'static> {
@@ -1205,7 +1235,7 @@ fn fit(s: &str, width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit, overlay_takes_key, mouse_prefix, render_help};
+    use super::{copy_text, fit, mouse_prefix, overlay_takes_key, render_help, tool_exists};
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
     use ratatui::style::{Color, Style};
@@ -1238,6 +1268,28 @@ mod tests {
             }
         }
         assert_eq!(buf[(30, 12)].bg, Color::Rgb(24, 24, 37));
+    }
+
+    #[test]
+    fn copy_text_actually_reaches_the_clipboard() {
+        if !tool_exists("powershell.exe") {
+            return; // 非 WSL，没有可验证的剪贴板工具
+        }
+        let marker = format!("pi-dock-clip-{}", std::process::id());
+        copy_text(&marker);
+        // powershell 冷启动可能要几百毫秒，轮询读回。
+        for _ in 0..25 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-Command", "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard"])
+                .output()
+                .expect("跑 powershell");
+            let got = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").trim_end().to_string();
+            if got == marker {
+                return;
+            }
+        }
+        panic!("copy_text 之后剪贴板里没有 {marker:?}");
     }
 
     #[test]
