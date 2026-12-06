@@ -81,7 +81,9 @@ pub fn download() -> Result<PathBuf, String> {
         return Err("没有 curl".into());
     }
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "--retry", "2", "--connect-timeout", "8", "--max-time", "120"]);
+    // --retry 默认只对 transient 错误重试；国内访问 GitHub 最常见的是 SSL EOF /
+    // 连接重置（curl 56），不加 --retry-all-errors 就是试一次直接放弃。
+    cmd.args(["-fsSL", "--retry", "3", "--retry-all-errors", "--connect-timeout", "8", "--max-time", "120"]);
     if let Some(proxy) = std::env::var_os("PI_DOCK_PROXY") {
         cmd.arg("--proxy").arg(proxy);
     }
