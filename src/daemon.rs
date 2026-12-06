@@ -88,6 +88,8 @@ struct World {
     order: Vec<u64>,
     clients: Vec<Client>,
     next_client: u64,
+    /// 每个 tab 当前由哪台屏幕主导尺寸（最后敲键盘的那台）。
+    active: HashMap<u64, u64>,
     pane: (u16, u16),
     tx: Sender<Ev>,
     rx: Receiver<Ev>,
@@ -144,6 +146,7 @@ pub fn run_server_at(dir: &Path, start: Start) -> Result<(), String> {
         exit: false,
         keep_socket: false,
         next_client: 1,
+        active: HashMap::new(),
     };
     match &start {
         Start::Fresh => {
@@ -499,18 +502,42 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
 
 /// 谁在敲键盘，PTY 就跟谁的尺寸（tmux / herdr 的 foreground 语义）。
     /// 之前是“先到先得”：笔记本先连就把台式机锁在 80 列，右边全是空白。
-    fn note_activity(&mut self, from: u64, _tab: u64) {
-        // 输入只更新活跃度，**不再改变 PTY 尺寸**。
-        // 上一轮“谁敲键盘跟谁的尺寸”实测会来回抖动：笔记本一动，220 列的
-        // 台式机立刻被压成 80 列。尺寸改由 max_size_of_viewers 统一决定。
+    /// PTY 尺寸跟着**正在敲键盘的那台屏幕**：它拿到完美排版，另一台拿到重排内容。
+    /// 只在活动屏幕真的换了时才改 PTY，同一台连续敲不会重复 resize（上一版就是
+    /// 被 attach/resize 双写搞成一帧改两次，来回抖）。
+    fn note_activity(&mut self, from: u64, tab: u64) {
         if let Some(client) = self.clients.iter_mut().find(|c| c.id == from) {
             client.last_active = Instant::now();
         }
+        if self.active_of(tab) == Some(from) {
+            return;
+        }
+        let Some((cols, rows)) = self.clients.iter().find(|c| c.id == from).map(|c| (c.cols, c.rows)) else {
+            return;
+        };
+        self.log(&format!("tab {tab} 活动屏幕切到 client {from}，PTY 定为 {cols}x{rows}"));
+        self.active.insert(tab, from);
+        self.resize_tab(tab, cols, rows);
+    }
+
+    fn active_of(&self, tab: u64) -> Option<u64> {
+        let owner = self.active.get(&tab).copied()?;
+        self.clients.iter().any(|c| c.id == owner).then_some(owner)
     }
 
     /// 同一个 tab 被多台不同尺寸的屏幕看着时，取最大尺寸：大屏完整，小屏拿到重排
     /// 后的内容。这是“一个 PTY 只有一个 winsize”下唯一稳定的选择 —— 稳定比
     /// “跟着最后敲的人”重要，否则两边来回重排。
+    /// 该 tab 现在该用哪个尺寸：活动屏幕的，否则所有观看者里最大的。
+    fn desired_size(&self, tab: u64) -> Option<(u16, u16)> {
+        if let Some(owner) = self.active_of(tab) {
+            if let Some(client) = self.clients.iter().find(|c| c.id == owner) {
+                return Some((client.cols, client.rows));
+            }
+        }
+        self.max_size_of_viewers(tab)
+    }
+
     fn max_size_of_viewers(&self, tab: u64) -> Option<(u16, u16)> {
         let mut best: Option<(u16, u16)> = None;
         for client in self.clients.iter().filter(|c| c.view == tab) {
@@ -594,7 +621,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
     /// 客户端尺寸变化后重算该 tab 的 PTY 尺寸（取所有观看者里最大的）。
     fn touch_geometry(&mut self, from: u64, tab: u64, _cols: u16, _rows: u16) {
         let _ = from;
-        let Some((cols, rows)) = self.max_size_of_viewers(tab) else { return };
+        let Some((cols, rows)) = self.desired_size(tab) else { return };
         self.resize_tab(tab, cols, rows);
     }
 
@@ -745,6 +772,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
         }
         self.order.retain(|x| *x != id);
         self.layout.tabs.retain(|t| t.id != id);
+        self.active.remove(&id);
         for client in self.clients.iter_mut() {
             if client.view == id {
                 client.view = next;

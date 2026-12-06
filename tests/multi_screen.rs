@@ -289,35 +289,43 @@ fn each_screen_keeps_its_own_sidebar_settings() {
 }
 
 #[test]
-fn the_bigger_screen_wins_and_stays_winning() {
-    // 回归：笔记本先连上成了 controller，台式机后连，敲键盘也被“先到先得”的锁忽略，
-    // 结果右边 140 列全是空白。现在谁在敲键盘，PTY 就跟谁的尺寸。
-    let dir = dir_for("takeover");
+fn the_screen_you_are_typing_on_gets_the_perfect_layout() {
+    // 一个 PTY 只有一个 winsize，所以"两台都完美"只能理解成：
+    // 谁在敲键盘谁拿到完美排版，另一台拿重排内容。
+    // 关键是切换要有意义、不来回抖：同一台连续输入不该重复 resize。
+    let dir = dir_for("active");
     let d = Daemon::spawn(dir);
-    let mut laptop = Screen::open(&d.dir, 60, 20);
     std::thread::sleep(Duration::from_secs(4));
-    laptop.input("stty size");
-    std::thread::sleep(Duration::from_millis(900));
-    let first = laptop.text();
-    assert!(first.contains("20 60"), "只有一台时 PTY 就是它的尺寸：\n{first}");
-
+    let mut laptop = Screen::open(&d.dir, 60, 20);
     let mut desk = Screen::open(&d.dir, 140, 40);
-    std::thread::sleep(Duration::from_millis(900));
+
+    laptop.input("stty size");
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(laptop.text().contains("20 60"), "笔记本敲键盘该拿到自己的尺寸");
+
     desk.input("stty size");
     std::thread::sleep(Duration::from_millis(1200));
-    let after = desk.text();
-    assert!(after.contains("40 140"), "大屏接入后 PTY 该取最大值 40 140：\n{after}");
+    assert!(desk.text().contains("40 140"), "台式机敲键盘该接管尺寸");
 
-    // 笔记本再敲也不许把 PTY 缩回去，否则两台来回重排。
-    laptop.input("stty size");
+    // 同一台再敲两次，尺寸不许来回跳（上一版就是 attach 全宽 + resize 扣侧栏，
+    // 一帧里改两次，画面来回抖）。
+    desk.input("stty size");
+    std::thread::sleep(Duration::from_millis(700));
+    desk.input("stty size");
     std::thread::sleep(Duration::from_millis(1200));
-    let again = desk.text();
-    assert!(again.contains("40 140"), "小屏敲键盘后 PTY 被缩小了（会来回抖动）：\n{again}");
+    let stable = desk.text();
+    assert!(stable.contains("40 140"), "台式机连续输入后尺寸被抖走了：\n{stable}");
+    assert!(!stable.contains("20 60\n"), "不该又变回笔记本的尺寸：\n{stable}");
 
-    // 笔记本拿到的是重排后的内容，行宽不超过自己的 60 列。
+    // 笔记本此时拿到的是重排后的内容，行宽不超过自己的 60 列。
     let widths = laptop.widths();
     let too_wide: Vec<usize> = widths.iter().copied().filter(|w| *w > 60).collect();
     assert!(too_wide.is_empty(), "笔记本收到了超过自己宽度的行（没重排）: {too_wide:?}");
+
+    // 笔记本再敲，尺寸回到它那边。
+    laptop.input("stty size");
+    std::thread::sleep(Duration::from_millis(1400));
+    assert!(laptop.text().contains("20 60"), "笔记本敲键盘该拿回尺寸");
 }
 
 #[test]
