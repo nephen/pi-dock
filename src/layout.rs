@@ -5,6 +5,16 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_WIDTH: u16 = 32;
 
+/// 一台屏幕自己的界面设置。用 Option 区分"没设过"和"设成 false"：
+/// 没设过的屏幕回落到 Layout 里的全局默认，老 layout.json 照旧能用。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScreenConfig {
+    #[serde(default)]
+    pub sidebar_visible: Option<bool>,
+    #[serde(default)]
+    pub sidebar_width: Option<u16>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Layout {
     pub version: u32,
@@ -12,6 +22,10 @@ pub struct Layout {
     /// 没有它时新客户端会全部落到 focused，两台叠在同一个 tab 上抢尺寸。
     #[serde(default)]
     pub views: std::collections::HashMap<String, u64>,
+    /// 每台屏幕自己的界面设置（侧栏开关/宽度），key 同 views。
+    /// 单 daemon 多屏幕时，一台改侧栏不该带着另一台一起变。
+    #[serde(default)]
+    pub screens: std::collections::HashMap<String, ScreenConfig>,
     pub next_id: u64,
     pub focused: u64,
     pub sidebar_visible: bool,
@@ -46,6 +60,7 @@ impl Layout {
         Self {
             version: 1,
             views: std::collections::HashMap::new(),
+            screens: std::collections::HashMap::new(),
             next_id: 1,
             focused: 0,
             sidebar_visible: true,

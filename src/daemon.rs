@@ -1,6 +1,6 @@
 use crate::handoff::{self, PaneState};
 use crate::jsonl::{self, Summary};
-use crate::layout::{self, Layout};
+use crate::layout::{self, Layout, ScreenConfig};
 use crate::osc::{self, Seen, StatusState, Watch};
 use crate::proto::{Card, ClientMsg, Inbound, ReportParams, ScreenRow, ServerMsg};
 use crate::pty;
@@ -522,6 +522,24 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
         best
     }
 
+    fn client_name(&self, from: u64) -> String {
+        self.clients
+            .iter()
+            .find(|c| c.id == from)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "default".into())
+    }
+
+    /// 这台屏幕的侧栏状态：自己的配置优先，没设过才用全局默认。
+    fn screen_sidebar(&self, name: &str) -> (bool, u16) {
+        let empty = ScreenConfig::default();
+        let cfg = self.layout.screens.get(name).unwrap_or(&empty);
+        (
+            cfg.sidebar_visible.unwrap_or(self.layout.sidebar_visible),
+            cfg.sidebar_width.unwrap_or(self.layout.sidebar_width).clamp(16, 120),
+        )
+    }
+
     /// 第一个没有活跃观看者的 tab。
     fn unclaimed_tab(&self) -> Option<u64> {
         self.order.iter().find(|tab| !self.clients.iter().any(|c| c.view == **tab)).copied()
@@ -689,11 +707,16 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                 }
             }
             ClientMsg::Sidebar { visible, width } => {
-                self.layout.sidebar_visible = visible;
+                // 写这台屏幕自己的配置，不再动全局：单 daemon 多屏幕时一台改侧栏
+                // 不该带着另一台一起变。全局字段只作为没设过时的默认值。
+                let name = self.client_name(from);
+                let entry = self.layout.screens.entry(name).or_default();
+                entry.sidebar_visible = Some(visible);
                 if width > 0 {
-                    self.layout.sidebar_width = width.clamp(16, 120);
+                    entry.sidebar_width = Some(width.clamp(16, 120));
                 }
                 self.dirty_layout = true;
+                self.dirty_screen = true;
             }
             ClientMsg::Detach => {}
             // 已在 attach 线程里用 Ev::Handoff 处理；已注册 client 再发就忽略。
@@ -998,10 +1021,11 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
         // 每个客户端收自己那份：focused 是它自己的视图，不是全局焦点。
         let cards = self.cards();
         for index in 0..self.clients.len() {
+            let (sidebar_visible, sidebar_width) = self.screen_sidebar(&self.clients[index].name.clone());
             let msg = ServerMsg::Layout {
                 cards: cards.clone(),
-                sidebar_visible: self.layout.sidebar_visible,
-                sidebar_width: self.layout.sidebar_width,
+                sidebar_visible,
+                sidebar_width,
                 focused: self.clients[index].view,
             };
             self.write_to_index(index, &msg);

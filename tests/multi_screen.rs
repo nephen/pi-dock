@@ -137,6 +137,15 @@ impl Screen {
             .collect()
     }
 
+    /// (sidebar_visible, sidebar_width)，来自 daemon 推给这台屏幕的那份 layout。
+    fn sidebar(&mut self) -> (bool, u16) {
+        let m = self.last_of("layout", 1.5).expect("该有 layout");
+        (
+            m["sidebar_visible"].as_bool().unwrap_or(true),
+            m["sidebar_width"].as_u64().unwrap_or(0) as u16,
+        )
+    }
+
     fn focused(&mut self) -> u64 {
         self.last_of("layout", 1.5).expect("该有 layout")["focused"]
             .as_u64()
@@ -253,7 +262,34 @@ fn each_screen_reopens_on_its_own_tab() {
 }
 
 #[test]
-fn the_screen_you_type_on_takes_over_the_pty() {
+fn each_screen_keeps_its_own_sidebar_settings() {
+    // 回归：侧栏开关和宽度原来存在全局 layout 里，一台改了另一台被迫跟着变。
+    // 单 daemon 多屏幕时它们只是同一批会话的两个视图，界面设置该各管各的。
+    let dir = dir_for("sidebar");
+    let d = Daemon::spawn(dir);
+    let mut big = Screen::open(&d.dir, 140, 40);
+    let mut small = Screen::open(&d.dir, 60, 20);
+    std::thread::sleep(Duration::from_millis(800));
+
+    big.send(r#"{"op":"sidebar","visible":true,"width":50}"#);
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(big.sidebar(), (true, 50), "大屏该拿到自己设的宽度");
+    assert_eq!(small.sidebar(), (true, 32), "小屏不该被大屏带跑（回落全局默认）");
+
+    small.send(r#"{"op":"sidebar","visible":false,"width":20}"#);
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(small.sidebar(), (false, 20), "小屏自己的设置");
+    assert_eq!(big.sidebar(), (true, 50), "大屏不该被小屏带跑");
+
+    // 两份设置都要落盘，重启后各回各的。
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(d.dir.join("layout.json")).unwrap()).unwrap();
+    let screens = saved["screens"].as_object().expect("layout 里该有 screens map");
+    assert_eq!(screens.len(), 2, "两台屏幕各一份配置，实际 {screens:?}");
+}
+
+#[test]
+fn the_bigger_screen_wins_and_stays_winning() {
     // 回归：笔记本先连上成了 controller，台式机后连，敲键盘也被“先到先得”的锁忽略，
     // 结果右边 140 列全是空白。现在谁在敲键盘，PTY 就跟谁的尺寸。
     let dir = dir_for("takeover");
