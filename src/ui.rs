@@ -1078,9 +1078,10 @@ fn slice_row(runs: &[Paint], from: u16, to: u16) -> String {
     out.trim_end().to_string()
 }
 
-/// 复制反馈跟 herdr 对齐：在 pane 内容区（`layout.pane_surface` 的等价物）里底部居中，
+/// 复制反馈：pane 内容区（`layout.pane_surface` 的等价物）的**右上角**，
 /// 宽 = 文案显示宽度 + 4，高 3 行，绿色全边框，`● 加粗文案`，持续 2 秒
-/// （herdr 的 copy_feedback_deadline = now + 2s）。
+/// （herdr 的 copy_feedback_deadline = now + 2s）。位置算法同 herdr 的 TopRight 一档：
+/// x = 右边界 - 宽，y = 区域顶部。
 const COPY_TOAST_SECS: Duration = Duration::from_secs(2);
 
 fn copy_toast_rect(area: Rect, message: &str) -> Rect {
@@ -1093,8 +1094,8 @@ fn copy_toast_rect(area: Rect, message: &str) -> Rect {
     let width = (content + 4).min(area.width);
     let height = 3u16.min(area.height);
     Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height),
+        area.x + area.width.saturating_sub(width),
+        area.y,
         width,
         height,
     )
@@ -1412,26 +1413,28 @@ mod tests {
     }
 
     #[test]
-    fn copy_toast_is_bottom_centered_like_herdr() {
+    fn copy_toast_size_follows_herdr_plus_four_rule() {
         let area = Rect::new(0, 0, 100, 30);
         let rect = copy_toast_rect(area, "已复制到剪贴板");
         // 7 个汉字 = 14 列，加 `● ` 2 列和边框 2 列 = 18。
         assert_eq!(rect.width, 18);
         assert_eq!(rect.height, 3);
-        assert_eq!(rect.x, (100 - 18) / 2);
-        assert_eq!(rect.bottom(), 30);
+        assert_eq!(rect.x, 100 - 18, "右上角：贴右边界");
+        assert_eq!(rect.y, 0);
+        assert_eq!(rect.top(), 0);
         // 英文短文案也按同样的 +4 规则。
         assert_eq!(copy_toast_rect(area, "copied").width, 10);
     }
 
     #[test]
-    fn copy_toast_centers_inside_the_pane_not_the_whole_screen() {
-        // 回归：之前拿整屏宽算居中，侧栏一开 toast 就明显偏左。
+    fn copy_toast_sits_in_the_top_right_of_the_pane() {
+        // 基准必须是 pane：拿整屏算的话侧栏一开位置就偏。右上角贴 pane 右边界和顶部。
         let pane = Rect::new(32, 0, 100 - 32, 30);
         let rect = copy_toast_rect(pane, "已复制到剪贴板");
-        assert_eq!(rect.x, 32 + (68 - 18) / 2);
+        assert_eq!(rect.x, 100 - 18);
+        assert_eq!(rect.y, 0);
         assert!(rect.x >= pane.x && rect.right() <= pane.right(), "toast 该整个落在 pane 里");
-        assert_eq!(rect.bottom(), 30);
+        assert_eq!(rect.right(), pane.right(), "右上角要贴 pane 右边界");
     }
 
     #[test]
