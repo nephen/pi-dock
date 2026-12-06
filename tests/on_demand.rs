@@ -173,13 +173,14 @@ fn started_tabs_report_their_memory() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let got = loop {
         let got = cards(&d);
-        if got.iter().all(|c| !c["memory"].as_str().unwrap_or_default().is_empty()) || Instant::now() > deadline {
+        if got.iter().all(|c| c["memory_mb"].as_u64().unwrap_or(0) > 0) || Instant::now() > deadline {
             break got;
         }
         std::thread::sleep(Duration::from_millis(200));
     };
     for card in &got {
-        let mem = card["memory"].as_str().unwrap_or_default();
-        assert!(mem.ends_with('M') || mem.ends_with('G'), "每个 tab 都该报内存: {card}");
+        let mb = card["memory_mb"].as_u64().unwrap_or(0);
+        // daemon 只传数字，格式化（312M / 1.5G）是显示层的事。
+        assert!(mb > 0, "每个 tab 都该报内存 MB: {card}");
     }
 }

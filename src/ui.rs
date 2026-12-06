@@ -699,10 +699,11 @@ fn tab_menu(hover: u8, width: u16) -> Paragraph<'static> {
 }
 
 fn card_at(view: &View, row: u16) -> Option<u64> {
-    if row == 0 {
+    let row = row as usize;
+    if row < HEADER_ROWS {
         return None;
     }
-    let index = view.scroll as usize + (row as usize - 1) / 4;
+    let index = view.scroll as usize + (row - HEADER_ROWS) / CARD_ROWS;
     view.cards.get(index).map(|card| card.id)
 }
 
@@ -723,12 +724,16 @@ mod card_tests {
     fn click_row_maps_to_card() {
         let mut view = View::new();
         view.cards = vec![
-            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory: String::new() },
-            Card { id: 5, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory: String::new() },
+            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0 },
+            Card { id: 5, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0 },
         ];
-        assert_eq!(card_at(&view, 1), Some(1));
-        assert_eq!(card_at(&view, 5), Some(5));
+        // 头两行是系统状态，卡片从第 2 行开始，每张 5 行。
         assert_eq!(card_at(&view, 0), None);
+        assert_eq!(card_at(&view, 1), None);
+        assert_eq!(card_at(&view, 2), Some(1));
+        assert_eq!(card_at(&view, 6), Some(1));
+        assert_eq!(card_at(&view, 7), Some(5));
+        assert_eq!(display_name("π - Simple Greeting Hello"), "Simple Greeting Hello");
         assert_eq!(display_name("π - Simple Greeting Hello"), "Simple Greeting Hello");
         assert_eq!(display_name("π"), "π");
         assert_eq!(legacy_keys(b"\x1b[118;5u"), b"\x16");
@@ -895,18 +900,26 @@ fn draw(f: &mut ratatui::Frame, view: &mut View) {
 }
 
 fn max_scroll(cards: usize, height: u16) -> u16 {
-    let visible = (height.saturating_sub(2) / 4) as usize;
+    let visible = (height as usize).saturating_sub(HEADER_ROWS + 1) / CARD_ROWS;
     cards.saturating_sub(visible.max(1)) as u16
 }
+
+/// 侧栏顶部占两行（系统状态 + 汇总），每张卡片固定五行。
+/// card_at / max_scroll / 这里的渲染必须共用同一组常量，否则点击会选错 tab。
+const HEADER_ROWS: usize = 2;
+const CARD_ROWS: usize = 5;
 
 fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
     let muted = Color::DarkGray;
     let text_w = width.saturating_sub(1) as usize;
     let limit = height.saturating_sub(1) as usize;
-    let mut lines = vec![side_line("×", Style::default().fg(muted), text_w)];
+    let mut lines = vec![
+        side_line(&format!("×  {}", system_line()), Style::default().fg(muted), text_w),
+        side_line(&totals_line(view), Style::default().fg(muted), text_w),
+    ];
     let start = view.scroll as usize;
     for card in view.cards.iter().skip(start) {
-        if lines.len() + 4 > limit {
+        if lines.len() + CARD_ROWS > limit {
             break;
         }
         let on = card.id == view.focused;
@@ -917,28 +930,81 @@ fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
         };
         let sub = if on { Style::default().fg(Color::Black).bg(Color::White) } else { Style::default().fg(muted) };
         lines.push(side_line(&format!("{} {}", icon(&card.state), display_name(&card.name)), title, text_w));
-        let mut mid = match (card.model.is_empty(), card.activity.as_str()) {
+        let mid = match (card.model.is_empty(), card.activity.as_str()) {
             (true, "" | "—") => String::new(),
             (true, activity) => activity.to_string(),
             (false, "" | "—") => card.model.clone(),
             (false, activity) => format!("{}  {}", card.model, activity),
         };
-        // 内存跟在第二行末尾：侧栏卡片固定 4 行，card_at() 按 4 行算索引，不能加行。
-        if !card.memory.is_empty() {
-            mid = if mid.is_empty() { card.memory.clone() } else { format!("{mid}  {}", card.memory) };
-        }
         lines.push(side_line(&format!("  {mid}"), sub, text_w));
+        lines.push(side_line(&memory_line(card.memory_mb), sub, text_w));
         lines.push(side_line(&format!("  {}", card.summary), sub, text_w));
         lines.push(side_line("", Style::default(), text_w));
     }
     if view.renaming && lines.len() < limit {
         lines.push(side_line(&format!("改名: {}", view.rename_buf), Style::default(), text_w));
     }
-    while lines.len() < limit {
-        lines.push(side_line("", Style::default(), text_w));
-    }
-    lines.push(side_line("快捷键", Style::default().fg(muted), text_w));
     Paragraph::new(lines)
+}
+
+/// 内存单独一行：条形按 1.5G 满格（pi 进程常见区间），未启动留空位。
+fn memory_line(mb: u64) -> String {
+    if mb == 0 {
+        return "  ◌ 未启动".to_string();
+    }
+    let full = ((mb as f64 / 1536.0) * 8.0).clamp(0.0, 8.0).round() as usize;
+    format!("  {}{}{}", "▓".repeat(full), "░".repeat(8 - full), memory_text(mb))
+}
+
+fn memory_text(mb: u64) -> String {
+    if mb >= 1024 {
+        format!(" {:.1}G", mb as f64 / 1024.0)
+    } else {
+        format!(" {mb}M")
+    }
+}
+
+/// 汇总行：已启动/总数 + 这些会话合计吃多少内存。
+fn totals_line(view: &View) -> String {
+    let started = view.cards.iter().filter(|c| c.memory_mb > 0).count();
+    let total: u64 = view.cards.iter().map(|c| c.memory_mb).sum();
+    format!("  会话 {started}/{}  {}", view.cards.len(), memory_text(total).trim())
+}
+
+/// 顶部系统状态：已用/总内存 + 1 分钟负载。
+fn system_line() -> String {
+    let (total_kb, avail_kb) = mem_kb();
+    if total_kb == 0 {
+        return load_line();
+    }
+    let used_kb = total_kb.saturating_sub(avail_kb);
+    format!("{:.1}G/{:.0}G  {}", used_kb as f64 / 1_048_576.0, total_kb as f64 / 1_048_576.0, load_line())
+}
+
+fn load_line() -> String {
+    let Ok(text) = std::fs::read_to_string("/proc/loadavg") else {
+        return String::new();
+    };
+    match text.split_whitespace().next() {
+        Some(load) => format!("⌁{load}"),
+        None => String::new(),
+    }
+}
+
+fn mem_kb() -> (u64, u64) {
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+        return (0, 0);
+    };
+    let mut total = 0u64;
+    let mut avail = 0u64;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total = rest.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail = rest.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+        }
+    }
+    (total, avail)
 }
 
 fn side_line(text: &str, style: Style, text_w: usize) -> Line<'static> {
@@ -1362,7 +1428,12 @@ fn fit(s: &str, width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{copy_toast_rect, fit, mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast, render_help, View};
+    use super::{
+        copy_toast_rect, fit, memory_line, memory_text, mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast,
+        render_help, sidebar, system_line, totals_line, Card, View,
+    };
+    use ratatui::buffer::Buffer;
+    use ratatui::widgets::Widget;
     use crossterm::event::{MouseButton, MouseEventKind};
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
@@ -1416,6 +1487,64 @@ mod tests {
         assert_eq!(pane_mouse_report(MouseEventKind::Drag(MouseButton::Left), 0, 0).as_deref(), Some("\x1b[<32;1;1M"));
         assert_eq!(pane_mouse_report(MouseEventKind::ScrollDown, 0, 0).as_deref(), Some("\x1b[<65;1;1M"));
         assert_eq!(pane_mouse_report(MouseEventKind::Moved, 0, 0), None);
+    }
+
+    /// 真渲染一遍侧栏，钉住排版：头两行系统状态，卡片固定五行。
+    #[test]
+    fn sidebar_renders_header_then_five_row_cards() {
+        let mut view = View::new();
+        view.cards = vec![
+            Card { id: 1, name: "重写 herdr".into(), state: "working".into(), model: "grok-4.7".into(), activity: "刚刚".into(), summary: "标签排版不好看".into(), memory_mb: 312 },
+            // 未启动的 tab：daemon 给的 activity 是 "—"，"未启动"只出现在内存行一次。
+            Card { id: 2, name: "千岛".into(), state: "未启动".into(), model: String::new(), activity: "—".into(), summary: "上次说到第 2 句".into(), memory_mb: 0 },
+        ];
+        view.focused = 1;
+        let area = Rect::new(0, 0, 32, 14);
+        let mut buf = Buffer::empty(area);
+        sidebar(&view, 32, 14).render(area, &mut buf);
+        // 宽字符会占两格，第二格是 spacer；按显示宽度推进才不会在中文之间多出空格。
+        let lines: Vec<String> = (0..14u16)
+            .map(|row| {
+                let mut line = String::new();
+                let mut col = 0u16;
+                while col < 32 {
+                    let sym = buf[(col, row)].symbol();
+                    let w = unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                    line.push_str(sym);
+                    col += w;
+                }
+                line.trim_end().to_string()
+            })
+            .collect();
+        eprintln!("── 侧栏实际渲染 ──\n{}\n────────────────", lines.join("\n"));
+        assert!(lines[0].starts_with('×'), "第一行还得是关闭按钮: {:?}", lines[0]);
+        assert!(lines[0].contains('G') && lines[0].contains('⌁'), "第一行该有内存和负载: {:?}", lines[0]);
+        assert!(lines[1].contains("会话 1/2"), "第二行该是汇总: {:?}", lines[1]);
+        assert!(lines[2].contains("重写 herdr"), "第三行该是第一张卡的标题: {:?}", lines[2]);
+        assert!(lines[4].contains('▓') && lines[4].contains("312M"), "第五行该是内存条: {:?}", lines[4]);
+        assert!(lines[5].contains("标签排版不好看"), "第六行该是摘要: {:?}", lines[5]);
+        assert_eq!(lines[6].replace('│', "").trim(), "", "第七行该是卡片间隔");
+        assert!(lines[7].contains("千岛"), "第二张卡该从第八行开始: {:?}", lines[7]);
+        assert!(lines[9].contains("未启动"), "未启动的 tab 内存行要标出来: {:?}", lines[9]);
+        assert!(!lines[8].contains("未启动"), "「未启动」不该重复出现在 activity 行: {:?}", lines[8]);
+    }
+
+    #[test]
+    fn memory_line_and_totals_format_stably() {
+        assert_eq!(memory_line(0), "  ◌ 未启动");
+        assert_eq!(memory_line(312).trim(), "▓▓░░░░░░ 312M");
+        assert_eq!(memory_line(1536).trim(), "▓▓▓▓▓▓▓▓ 1.5G");
+        assert_eq!(memory_text(999), " 999M");
+        assert_eq!(memory_text(2048), " 2.0G");
+        let mut view = View::new();
+        view.cards = vec![
+            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 300 },
+            Card { id: 2, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0 },
+        ];
+        assert_eq!(totals_line(&view), "  会话 1/2  300M");
+        // 顶部系统状态在 Linux 上必须真读得到数，不能是空串。
+        let line = system_line();
+        assert!(line.contains('G') && line.contains('⌁'), "系统状态行: {line:?}");
     }
 
     #[test]

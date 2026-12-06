@@ -767,9 +767,9 @@ impl World {
                         name,
                         state: "未启动".into(),
                         model: String::new(),
-                        activity: "未启动".into(),
+                        activity: "—".into(),
                         summary,
-                        memory: String::new(),
+                        memory_mb: 0,
                     });
                 };
                 let name = meta
@@ -786,7 +786,7 @@ impl World {
                     model: tab.summary.model.clone(),
                     activity: jsonl::activity(tab.mtime, tab.state.contains("已退出"), now),
                     summary,
-                    memory: memory_label(rss_of_tree(tab.pid)),
+                    memory_mb: rss_of_tree(tab.pid) / 1024,
                 })
             })
             .collect()
@@ -1136,17 +1136,6 @@ fn rss_of_pid(pid: u32) -> u64 {
         }
     }
     0
-}
-
-fn memory_label(kb: u64) -> String {
-    if kb == 0 {
-        return String::new();
-    }
-    if kb >= 1024 * 1024 {
-        format!("{:.1}G", kb as f64 / 1_048_576.0)
-    } else {
-        format!("{}M", kb / 1024)
-    }
 }
 
 /// PTY 读线程。交接时靠 pause 标志停读，避免两边瓜分输出。
