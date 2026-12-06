@@ -2,7 +2,7 @@ use crate::handoff::{self, PaneState};
 use crate::jsonl::{self, Summary};
 use crate::layout::{self, Layout, ScreenConfig};
 use crate::osc::{self, Seen, StatusState, Watch};
-use crate::proto::{Card, ClientMsg, Inbound, ReportParams, ScreenRow, ServerMsg};
+use crate::proto::{Card, ClientMsg, Inbound, ReportParams, ServerMsg};
 use crate::pty;
 use crate::screen;
 use std::collections::HashMap;
@@ -1097,15 +1097,6 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
         let _ = self.clients[index].stream.write_all(&bytes);
     }
 
-    fn send(&mut self, msg: &ServerMsg) {
-        let Ok(line) = serde_json::to_string(msg) else {
-            return;
-        };
-        let bytes = format!("{line}\n").into_bytes();
-        for client in self.clients.iter_mut() {
-            let _ = client.stream.write_all(&bytes);
-        }
-    }
 }
 
 fn apply_events(tab: &mut PtyTab, events: &[Seen], layout: &mut Layout) -> bool {

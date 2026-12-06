@@ -1,7 +1,7 @@
 use base64::Engine;
 
 use crate::proto::{Card, ClientMsg, Paint, ScreenRow, ServerMsg};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+use crossterm::event::{self, KeyModifiers, MouseButton, MouseEventKind};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::layout::Rect;
@@ -42,7 +42,6 @@ struct View {
     status_at: Option<std::time::Instant>,
     renaming: bool,
     rename_buf: String,
-    new_tab: bool,
     menu: Option<(u64, u16, u16, u16)>,
     menu_hover: u8,
 }
@@ -74,7 +73,6 @@ impl View {
             status_at: None,
             renaming: false,
             rename_buf: String::new(),
-            new_tab: false,
             menu: None,
             menu_hover: 0,
         }
@@ -189,8 +187,7 @@ fn on_mouse(
                     match m.kind {
                         MouseEventKind::Down(MouseButton::Right) if on_sidebar => {
                             if let Some(card) = card_at(view, m.row) {
-                                let cols = term.size().map(|s| s.width).unwrap_or(80);
-                                let rows = term.size().map(|s| s.height).unwrap_or(24);
+                                    let rows = term.size().map(|s| s.height).unwrap_or(24);
                                 view.menu_hover = 0;
                                 let width = side.saturating_sub(1).clamp(8, 24);
                                 view.menu = Some((card, 0, m.row.min(rows.saturating_sub(2)), width));
@@ -221,7 +218,6 @@ fn on_mouse(
                         }
                         MouseEventKind::Down(MouseButton::Left) if on_split => view.dragging = true,
                         MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Moved if view.dragging => {
-                            let cols = term.size().map(|s| s.width).unwrap_or(80);
                             let width = (m.column + 1).clamp(16, cols.saturating_sub(20).max(16));
                             if width != view.sidebar_width {
                                 view.sidebar_width = width;
@@ -389,7 +385,6 @@ fn take_input(
                     let side = drawn_sidebar(view.sidebar_visible, view.sidebar_width, cols);
                     let sidebar = side > 0 && ev.column < side.saturating_sub(1);
                     let split = side > 0 && ev.column + 1 >= side.saturating_sub(1) && ev.column <= side;
-                    let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
                     if view.dragging
                         || sidebar
                         || split
@@ -475,16 +470,6 @@ fn parse_sgr(seq: &[u8]) -> Option<crossterm::event::MouseEvent> {
         MouseEventKind::Down(button)
     };
     Some(crossterm::event::MouseEvent { kind, column, row, modifiers })
-}
-
-fn side_width(view: &View, cols: u16) -> u16 {
-    if !view.sidebar_visible {
-        0
-    } else if cols < view.sidebar_width + 2 {
-        view.sidebar_width
-    } else {
-        view.sidebar_width.min(cols.saturating_sub(1))
-    }
 }
 
 fn legacy_keys(bytes: &[u8]) -> Vec<u8> {
@@ -597,75 +582,6 @@ enum Action {
     Wire(ClientMsg),
 }
 
-fn on_key(view: &mut View, key: KeyEvent) -> Option<Action> {
-    view.selection = None;
-    if view.renaming {
-        match key.code {
-            KeyCode::Esc => {
-                view.renaming = false;
-                view.rename_buf.clear();
-            }
-            KeyCode::Enter => {
-                view.renaming = false;
-                let name = std::mem::take(&mut view.rename_buf);
-                return Some(Action::Wire(ClientMsg::Rename { name }));
-            }
-            KeyCode::Backspace => {
-                view.rename_buf.pop();
-            }
-            KeyCode::Char(c) => view.rename_buf.push(c),
-            _ => {}
-        }
-        return None;
-    }
-    if view.help {
-        view.help = false;
-        return None;
-    }
-    if view.prefix {
-        view.prefix = false;
-        return match key.code {
-            KeyCode::Char('?') | KeyCode::Char('h') => {
-                view.help = true;
-                None
-            }
-            KeyCode::Char('b') => {
-                view.sidebar_visible = !view.sidebar_visible;
-                Some(Action::Wire(ClientMsg::Sidebar {
-                    visible: view.sidebar_visible,
-                    width: view.sidebar_width,
-                }))
-            }
-            KeyCode::Char('c') => Some(Action::Wire(ClientMsg::New { args: String::new() })),
-            KeyCode::Char('x') => Some(Action::Wire(ClientMsg::Close)),
-            KeyCode::Char('n') | KeyCode::Down => {
-                Some(Action::Wire(ClientMsg::Focus { id: neighbor(view, 1) }))
-            }
-            KeyCode::Char('p') | KeyCode::Up => {
-                Some(Action::Wire(ClientMsg::Focus { id: neighbor(view, -1) }))
-            }
-            KeyCode::Char(',') => {
-                view.renaming = true;
-                view.rename_buf.clear();
-                None
-            }
-            KeyCode::Char('d') | KeyCode::Char('q') => Some(Action::Quit),
-            KeyCode::Char(c) if c.is_ascii_digit() => {
-                let n = (c as u8 - b'0') as usize;
-                view.cards.get(n.saturating_sub(1)).map(|card| Action::Wire(ClientMsg::Focus { id: card.id }))
-            }
-            _ => None,
-        };
-    }
-    if key.code == KeyCode::Char('b') && key.modifiers.contains(KeyModifiers::CONTROL)
-        || key.code == KeyCode::Char('\u{2}')
-    {
-        view.prefix = true;
-        return None;
-    }
-    Some(Action::Wire(ClientMsg::Input { data: encode_key(key) }))
-}
-
 fn clear_cells(buf: &mut ratatui::buffer::Buffer, rect: Rect) {
     let right = rect.x.saturating_add(rect.width);
     let bottom = rect.y.saturating_add(rect.height);
@@ -755,52 +671,6 @@ fn neighbor(view: &View, delta: isize) -> u64 {
     let pos = view.cards.iter().position(|c| c.id == view.focused).unwrap_or(0) as isize;
     let next = (pos + delta).rem_euclid(view.cards.len().max(1) as isize) as usize;
     view.cards.get(next).map(|c| c.id).unwrap_or(view.focused)
-}
-
-fn encode_key(key: KeyEvent) -> String {
-    let mods = modifier_bits(key.modifiers);
-    if mods != 1 {
-        if let Some(code) = kitty_code(key.code) {
-            return format!("\x1b[{code};{mods}u");
-        }
-    }
-    match key.code {
-        KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::CONTROL) && c.is_ascii_alphabetic() => {
-            char::from(c.to_ascii_lowercase() as u8 - b'a' + 1).to_string()
-        }
-        KeyCode::Char(c) => c.to_string(),
-        KeyCode::Enter => "\r".into(),
-        KeyCode::Backspace => "\x7f".into(),
-        KeyCode::Tab => "\t".into(),
-        KeyCode::Esc => "\x1b".into(),
-        KeyCode::Up => "\x1b[A".into(),
-        KeyCode::Down => "\x1b[B".into(),
-        KeyCode::Right => "\x1b[C".into(),
-        KeyCode::Left => "\x1b[D".into(),
-        other => kitty_code(other).map(|code| format!("\x1b[{code}u")).unwrap_or_default(),
-    }
-}
-
-fn modifier_bits(mods: KeyModifiers) -> u8 {
-    let mut bits = 1u8;
-    if mods.contains(KeyModifiers::SHIFT) { bits += 1; }
-    if mods.contains(KeyModifiers::ALT) { bits += 2; }
-    if mods.contains(KeyModifiers::CONTROL) { bits += 4; }
-    bits
-}
-
-fn kitty_code(code: KeyCode) -> Option<u32> {
-    Some(match code {
-        KeyCode::Enter => 13,
-        KeyCode::Tab => 9,
-        KeyCode::Backspace => 127,
-        KeyCode::Esc => 27,
-        KeyCode::Left => 57417,
-        KeyCode::Right => 57418,
-        KeyCode::Up => 57419,
-        KeyCode::Down => 57420,
-        _ => return None,
-    })
 }
 
 fn drawn_sidebar(visible: bool, width: u16, cols: u16) -> u16 {
@@ -1089,16 +959,6 @@ fn paint_style(run: &Paint) -> Style {
         style = style.add_modifier(Modifier::REVERSED);
     }
     style
-}
-
-fn overlaps(row: u16, from: u16, to: u16, area: (u16, u16, u16, u16)) -> bool {
-    let (r1, c1, r2, c2) = area;
-    if row < r1 || row > r2 {
-        return false;
-    }
-    let start = if row == r1 { c1 } else { 0 };
-    let end = if row == r2 { c2.saturating_add(1) } else { u16::MAX };
-    from < end && to > start
 }
 
 fn pane_pos(column: u16, row: u16, view: &View) -> Option<(u16, u16)> {

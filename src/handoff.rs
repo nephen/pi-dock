@@ -139,13 +139,13 @@ fn recv_fd_batch(stream: &UnixStream, want: usize) -> Result<Vec<OwnedFd>, Strin
         while !cmsg.is_null() {
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
                 let len = (*cmsg).cmsg_len as usize;
-                let hdr = unsafe { libc::CMSG_LEN(0) } as usize;
+                let hdr = libc::CMSG_LEN(0) as usize;
                 let count = (len - hdr) / std::mem::size_of::<libc::c_int>();
                 let ptr = libc::CMSG_DATA(cmsg) as *const libc::c_int;
                 for i in 0..count {
                     let fd = *ptr.add(i);
                     // 收到的 fd 已经属于本进程，直接接管所有权。
-                    out.push(unsafe { OwnedFd::from_raw_fd(fd) });
+                    out.push(OwnedFd::from_raw_fd(fd));
                 }
             }
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
