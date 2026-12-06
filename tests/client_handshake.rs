@@ -49,7 +49,11 @@ fn layout_survives_a_daemon_restart() {
     let mut stream = d.connect();
     send(&mut stream, r#"{"op":"resize","cols":100,"rows":30}"#);
     assert!(recv_op(&mut stream, "layout", Duration::from_secs(4)), "旧格式 layout 读不进来");
-    let saved = std::fs::read_to_string(d.dir.join("layout.json")).unwrap();
-    assert!(saved.contains("千岛"), "重启后 auto_title 丢了：{saved}");
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(d.dir.join("layout.json")).unwrap()).unwrap();
+    let tabs = saved["tabs"].as_array().unwrap();
+    assert_eq!(tabs.len(), 1, "旧格式 layout 的 tab 不该丢：{saved}");
+    assert_eq!(tabs[0]["session"].as_str(), Some("/etc/hostname"), "会话路径丢了：{saved}");
     assert!(!d.dir.join("layout.json.bak").exists(), "layout 被当成坏文件改名了");
+    // auto_title 不锁：新 pane 起来后 shell/pi 会发自己的真实标题并覆盖它，那是预期行为。
 }

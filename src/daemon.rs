@@ -31,8 +31,11 @@ const LAYOUT_NAME: &str = "layout.json";
 const REPORT_TRUST: Duration = Duration::from_secs(600);
 
 enum Ev {
-    Msg(ClientMsg),
-    BecomeClient(UnixStream),
+    Msg(u64, ClientMsg),
+    /// 某个连接的第一条 op：把写端一并交给 World，这时才注册成 client。
+    /// hook 连接只发 method，不会走到这里，所以不会被当成客户端收到屏幕推送。
+    Open(u64, UnixStream, ClientMsg),
+    Closed(u64),
     Reply(UnixStream),
     Handoff(UnixStream),
     HandoffDone(bool),
@@ -49,6 +52,9 @@ struct PtyTab {
     parser: vt100::Parser,
     watch: Watch,
     state: String,
+    /// 这个 tab 当前 PTY 的真实尺寸（由 controller 客户端决定）。
+    cols: u16,
+    rows: u16,
     /// 最后一次收到这个 tab 里 pi 上报的时刻。超过时效就重新启用 /proc 扫描。
     last_report: Option<Instant>,
     summary: Summary,
@@ -59,12 +65,25 @@ struct PtyTab {
     pause: Arc<AtomicBool>,
 }
 
+struct Client {
+    id: u64,
+    stream: UnixStream,
+    cols: u16,
+    rows: u16,
+    /// 这个客户端正在看的 tab。多屏幕各看各的，不再共用一个全局焦点。
+    view: u64,
+}
+
 struct World {
     layout: Layout,
     path: PathBuf,
     tabs: HashMap<u64, PtyTab>,
     order: Vec<u64>,
-    clients: Vec<UnixStream>,
+    clients: Vec<Client>,
+    next_client: u64,
+    /// 每个 tab 的尺寸由谁决定（第一个 attach 到它的客户端）。非 controller 的 resize
+    /// 不改 PTY，只改自己视图 —— 这是止住多屏幕互相踩尺寸的关键。
+    controller: HashMap<u64, u64>,
     pane: (u16, u16),
     tx: Sender<Ev>,
     rx: Receiver<Ev>,
@@ -120,6 +139,8 @@ pub fn run_server_at(dir: &Path, start: Start) -> Result<(), String> {
         dirty_screen: false,
         exit: false,
         keep_socket: false,
+        next_client: 1,
+        controller: HashMap::new(),
     };
     match &start {
         Start::Fresh => {
@@ -132,8 +153,7 @@ pub fn run_server_at(dir: &Path, start: Start) -> Result<(), String> {
                 .collect();
             if specs.is_empty() {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/root"));
-                world.spawn(cwd.to_string_lossy().into_owned(), None, Vec::new())?;
-            } else {
+                world.spawn(cwd.to_string_lossy().into_owned(), None, Vec::new())?;            } else {
                 // 默认全部恢复：pi-mobile 要能在手机上看到并接管所有会话，
                 // 只留 focused 的话其他会话就没有活进程。
                 // 想省内存可以 PI_DOCK_ON_DEMAND=1 切回按需（代价是未启动的 tab 不活跃）。
@@ -248,6 +268,9 @@ impl World {
         // 对端 pid 用 SO_PEERCRED 拿，同用户外部进程伪不了。herdr 用 hook authority
         // 字符串，这里直接校进程树。
         let peer = peer_pid(&stream).unwrap_or(0);
+        // 每个连接一个稳定 id：视图、尺寸、controller 归属都挂在它上面。
+        let cid = self.next_client;
+        self.next_client += 1;
         let tx = self.tx.clone();
         thread::spawn(move || {
             let mut lines = BufReader::new(read);
@@ -273,13 +296,17 @@ impl World {
                                 }
                             }
                             Ok(Inbound::Op(msg)) => {
-                                if let Some(w) = write.take() {
-                                    if tx.send(Ev::BecomeClient(w)).is_err() {
-                                        break;
+                                match write.take() {
+                                    Some(w) => {
+                                        if tx.send(Ev::Open(cid, w, msg)).is_err() {
+                                            break;
+                                        }
                                     }
-                                }
-                                if tx.send(Ev::Msg(msg)).is_err() {
-                                    break;
+                                    None => {
+                                        if tx.send(Ev::Msg(cid, msg)).is_err() {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                             Ok(Inbound::Report(report)) if report.method == "pi_dock.report_session" => {
@@ -295,17 +322,18 @@ impl World {
                     }
                 }
             }
+            let _ = tx.send(Ev::Closed(cid));
         });
     }
 
-    fn spawn(&mut self, cwd: String, session: Option<String>, args: Vec<String>) -> Result<(), String> {
+    fn spawn(&mut self, cwd: String, session: Option<String>, args: Vec<String>) -> Result<u64, String> {
         let id = self.layout.alloc(cwd.clone(), session.clone());
         if let Some(tab) = self.layout.tabs.iter_mut().find(|t| t.id == id) {
             tab.args = args;
         }
         self.spawn_existing(id, cwd, session)?;
         self.dirty_layout = true;
-        Ok(())
+        Ok(id)
     }
 
     fn spawn_existing(&mut self, id: u64, cwd: String, session: Option<String>) -> Result<(), String> {
@@ -346,6 +374,8 @@ impl World {
                 parser: vt100::Parser::new(rows, cols, 0),
                 watch: Watch::new(),
                 state: "idle".into(),
+                cols,
+                rows,
                 last_report: None,
                 summary: empty_summary(),
                 mtime: None,
@@ -362,12 +392,20 @@ impl World {
 
     fn on_event(&mut self, ev: Ev) {
         match ev {
-            Ev::Msg(msg) => self.handle(msg),
-            Ev::BecomeClient(stream) => {
-                self.clients.push(stream);
+            Ev::Open(id, stream, msg) => {
+                let (cols, rows) = match &msg {
+                    ClientMsg::Attach { cols, rows } | ClientMsg::Resize { cols, rows } => (*cols, *rows),
+                    _ => self.pane,
+                };
+                self.open_client(id, stream, cols, rows);
+                self.client_msg(id, msg);
+            }
+            Ev::Closed(id) => {
+                self.clients.retain(|c| c.id != id);
                 self.dirty_layout = true;
                 self.dirty_screen = true;
             }
+            Ev::Msg(from, msg) => self.client_msg(from, msg),
             Ev::Reply(mut stream) => {
                 let msg = self.layout_msg();
                 let _ = writeln!(stream, "{}", serde_json::to_string(&msg).unwrap_or_default());
@@ -404,7 +442,7 @@ impl World {
                     if apply_events(tab, &events, &mut self.layout) {
                         self.dirty_layout = true;
                     }
-                    if self.focused() == Some(id) {
+                    if self.any_view_is(id) {
                         self.dirty_screen = true;
                     }
                 }
@@ -423,17 +461,102 @@ impl World {
         }
     }
 
-    fn handle(&mut self, msg: ClientMsg) {
+    /// 所有客户端都在看的 tab 集合里有没有这个（屏幕要推给它们）。
+    fn any_view_is(&self, id: u64) -> bool {
+        self.clients.iter().any(|c| c.view == id)
+    }
+
+    fn client_size(&self, from: u64) -> (u16, u16) {
+        self.clients
+            .iter()
+            .find(|c| c.id == from)
+            .map(|c| (c.cols, c.rows))
+            .unwrap_or(self.pane)
+    }
+
+    /// 注册一个客户端。没有客户端时 layout.focused 是默认视图。
+    fn open_client(&mut self, id: u64, stream: UnixStream, cols: u16, rows: u16) {
+        let (cols, rows) = (cols.max(20), rows.max(6));
+        self.pane = (cols, rows);
+        let view = self.layout.focused;
+        self.clients.push(Client { id, stream, cols, rows, view });
+        self.touch_geometry(id, view, cols, rows);
+        // 新客户端必须立刻拿到一份 layout，否则 view.ready 一直 false，
+        // 界面就卡在「连接中…」（重构后差点漏掉这条，是 handoff_live 拓出来的）。
+        self.dirty_layout = true;
+        self.dirty_screen = true;
+    }
+
+    /// 一个 tab 的 PTY 尺寸只由它的 controller 决定。非 controller 的 resize 不改 PTY，
+    /// 只改自己视图（推送时按它的宽度重排）—— 这就是多屏幕不再互踩的那把锁。
+    fn touch_geometry(&mut self, from: u64, tab: u64, cols: u16, rows: u16) {
+        let alive = |id: u64| self.clients.iter().any(|c| c.id == id);
+        match self.controller.get(&tab).copied() {
+            None => {
+                self.controller.insert(tab, from);
+                self.resize_tab(tab, cols, rows);
+            }
+            Some(owner) if owner == from || !alive(owner) => {
+                self.controller.insert(tab, from);
+                self.resize_tab(tab, cols, rows);
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn resize_tab(&mut self, id: u64, cols: u16, rows: u16) {
+        let Some(tab) = self.tabs.get_mut(&id) else { return };
+        if tab.cols == cols && tab.rows == rows {
+            return;
+        }
+        let _ = pty::resize(tab.master.as_raw_fd(), cols, rows);
+        tab.parser.set_size(rows, cols);
+        tab.cols = cols;
+        tab.rows = rows;
+        self.dirty_screen = true;
+    }
+
+    fn set_view(&mut self, from: u64, tab: u64) {
+        if let Some(client) = self.clients.iter_mut().find(|c| c.id == from) {
+            client.view = tab;
+        }
+        // 全局 focused 仍跟着走：layout.json 的 focused 决定重启时哪个 tab 自动拉起。
+        self.layout.focused = tab;
+        let (cols, rows) = self.client_size(from);
+        self.touch_geometry(from, tab, cols, rows);
+        self.dirty_layout = true;
+        self.dirty_screen = true;
+    }
+
+    fn view_of(&self, from: u64) -> Option<u64> {
+        let view = self.clients.iter().find(|c| c.id == from)?.view;
+        if self.tabs.contains_key(&view) {
+            Some(view)
+        } else {
+            self.order.last().copied()
+        }
+    }
+
+    fn resize_view(&mut self, from: u64, cols: u16, rows: u16) {
+        let (cols, rows) = (cols.max(20), rows.max(6));
+        let Some(client) = self.clients.iter_mut().find(|c| c.id == from) else {
+            return;
+        };
+        client.cols = cols;
+        client.rows = rows;
+        let view = client.view;
+        self.touch_geometry(from, view, cols, rows);
+        self.dirty_screen = true;
+    }
+
+    fn client_msg(&mut self, from: u64, msg: ClientMsg) {
+        let view = self.view_of(from);
         match msg {
             ClientMsg::Attach { cols, rows } | ClientMsg::Resize { cols, rows } => {
-                self.pane = (cols.max(1), rows.max(1));
-                if let Some(id) = self.focused() {
-                    self.resize_one(id);
-                }
-                self.dirty_screen = true;
+                self.resize_view(from, cols, rows);
             }
             ClientMsg::Input { data } => {
-                if let Some(id) = self.focused() {
+                if let Some(id) = view {
                     if let Some(tab) = self.tabs.get_mut(&id) {
                         tab.state = osc::after_input(&tab.state).to_string();
                         let _ = tab.writer.write_all(data.as_bytes());
@@ -456,20 +579,19 @@ impl World {
                         return;
                     }
                 }
-                self.layout.focused = id;
-                self.resize_one(id);
-                self.dirty_layout = true;
-                self.dirty_screen = true;
+                self.set_view(from, id);
             }
             ClientMsg::New { args } => {
-                let cwd = self.focused_cwd();
-                let _ = self.spawn(cwd, None, split_args(&args));
+                let cwd = self.cwd_of(view);
+                if let Ok(id) = self.spawn(cwd, None, split_args(&args)) {
+                    self.set_view(from, id);
+                }
                 self.dirty_screen = true;
             }
-            ClientMsg::Close => self.close_focused(),
+            ClientMsg::Close => self.close_view(from),
             ClientMsg::Rename { name } => {
                 let name = name.trim().to_string();
-                if let Some(id) = self.focused() {
+                if let Some(id) = view {
                     if let Some(tab) = self.layout.tabs.iter_mut().find(|t| t.id == id) {
                         tab.manual_name = if name.is_empty() { None } else { Some(name) };
                         self.dirty_layout = true;
@@ -492,41 +614,10 @@ impl World {
         }
     }
 
-    fn focused(&self) -> Option<u64> {
-        if self.tabs.contains_key(&self.layout.focused) {
-            Some(self.layout.focused)
-        } else {
-            self.order.last().copied()
-        }
-    }
-
-    fn focused_cwd(&self) -> String {
-        let id = self.focused();
-        self.layout
-            .tabs
-            .iter()
-            .find(|t| Some(t.id) == id)
-            .map(|t| t.cwd.clone())
-            .unwrap_or_else(|| "/root".into())
-    }
-
-    fn resize_one(&mut self, id: u64) {
-        let (cols, rows) = self.pane;
-        let Some(tab) = self.tabs.get_mut(&id) else {
-            return;
-        };
-        let (cur_rows, cur_cols) = tab.parser.screen().size();
-        if cur_rows == rows && cur_cols == cols {
-            return;
-        }
-        let _ = pty::resize(tab.master.as_raw_fd(), cols, rows);
-        tab.parser.set_size(rows, cols);
-    }
-
-    fn close_focused(&mut self) {
-        let Some(id) = self.focused() else {
-            return;
-        };
+    /// 只关这个客户端正在看的 tab；其他客户端若也在看，视图一并挪到下一个。
+    fn close_view(&mut self, from: u64) {
+        let Some(id) = self.view_of(from) else { return };
+        let next = self.order.iter().find(|x| **x != id).copied().unwrap_or(0);
         if let Some(tab) = self.tabs.remove(&id) {
             let pid = tab.pid;
             unsafe { libc::kill(pid as i32, libc::SIGHUP) };
@@ -541,9 +632,29 @@ impl World {
         }
         self.order.retain(|x| *x != id);
         self.layout.tabs.retain(|t| t.id != id);
-        self.layout.focused = self.order.last().copied().unwrap_or(0);
+        self.controller.remove(&id);
+        for client in self.clients.iter_mut() {
+            if client.view == id {
+                client.view = next;
+            }
+        }
+        self.layout.focused = next;
+        if next != 0 {
+            let (cols, rows) = self.client_size(from);
+            self.touch_geometry(from, next, cols, rows);
+        }
         self.dirty_layout = true;
         self.dirty_screen = true;
+    }
+
+    fn cwd_of(&self, view: Option<u64>) -> String {
+        let id = view.or(self.order.last().copied());
+        self.layout
+            .tabs
+            .iter()
+            .find(|t| Some(t.id) == id)
+            .map(|t| t.cwd.clone())
+            .unwrap_or_else(|| "/root".into())
     }
 
     fn scan(&mut self) {
@@ -555,7 +666,7 @@ impl World {
             if !due {
                 continue;
             }
-            let wait = if self.focused() == Some(id) { 150 } else { 800 };
+            let wait = if self.any_view_is(id) { 150 } else { 800 };
             if let Some(tab) = self.tabs.get_mut(&id) {
                 tab.next_scan = now + Duration::from_millis(wait);
             }
@@ -611,6 +722,8 @@ impl World {
                 parser,
                 watch: Watch::new(),
                 state: pane.state,
+                cols: pane.cols,
+                rows: pane.rows,
                 last_report: None,
                 summary: empty_summary(),
                 mtime: None,
@@ -793,8 +906,17 @@ impl World {
     }
 
     fn push_layout(&mut self) {
-        let msg = self.layout_msg();
-        self.send(&msg);
+        // 每个客户端收自己那份：focused 是它自己的视图，不是全局焦点。
+        let cards = self.cards();
+        for index in 0..self.clients.len() {
+            let msg = ServerMsg::Layout {
+                cards: cards.clone(),
+                sidebar_visible: self.layout.sidebar_visible,
+                sidebar_width: self.layout.sidebar_width,
+                focused: self.clients[index].view,
+            };
+            self.write_to_index(index, &msg);
+        }
     }
 
     fn layout_msg(&self) -> ServerMsg {
@@ -802,43 +924,45 @@ impl World {
             cards: self.cards(),
             sidebar_visible: self.layout.sidebar_visible,
             sidebar_width: self.layout.sidebar_width,
-            focused: self.focused().unwrap_or(0),
+            focused: self.layout.focused,
         }
     }
 
     fn push_screen(&mut self) {
-        let Some(id) = self.focused() else {
+        for index in 0..self.clients.len() {
+            let (id, cols, rows) = {
+                let client = &self.clients[index];
+                (client.view, client.cols, client.rows)
+            };
+            let Some(tab) = self.tabs.get(&id) else { continue };
+            let screen = tab.parser.screen();
+            // 按这个客户端的宽度重排：PTY 是 controller 的尺寸，窄屏幕不该被拉伸或裁切。
+            let (lines, cursor, hide_cursor, mouse) = screen::frame(&screen, cols, rows);
+            let msg = ServerMsg::Screen {
+                cursor,
+                hide_cursor,
+                mouse,
+                rows: lines,
+            };
+            self.write_to_index(index, &msg);
+        }
+    }
+
+    fn write_to_index(&mut self, index: usize, msg: &ServerMsg) {
+        let Ok(line) = serde_json::to_string(msg) else {
             return;
         };
-        let Some(tab) = self.tabs.get(&id) else {
-            return;
-        };
-        let screen = tab.parser.screen();
-        let (rows, cols) = screen.size();
-        let lines = (0..rows).map(|row| ScreenRow::Runs(screen::row_runs(screen, row, cols))).collect();
-        let (y, x) = screen.cursor_position();
-        self.send(&ServerMsg::Screen {
-            cursor: [x, y],
-            hide_cursor: screen.hide_cursor(),
-            mouse: screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None,
-            rows: lines,
-        });
+        let bytes = format!("{line}\n").into_bytes();
+        let _ = self.clients[index].stream.write_all(&bytes);
     }
 
     fn send(&mut self, msg: &ServerMsg) {
-        let Ok(mut line) = serde_json::to_string(msg) else {
+        let Ok(line) = serde_json::to_string(msg) else {
             return;
         };
-        line.push('\n');
-        let bytes = line.into_bytes();
-        let mut dead = Vec::new();
-        for (i, stream) in self.clients.iter_mut().enumerate() {
-            if stream.write_all(&bytes).is_err() {
-                dead.push(i);
-            }
-        }
-        for i in dead.into_iter().rev() {
-            self.clients.remove(i);
+        let bytes = format!("{line}\n").into_bytes();
+        for client in self.clients.iter_mut() {
+            let _ = client.stream.write_all(&bytes);
         }
     }
 }

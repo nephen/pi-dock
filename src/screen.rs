@@ -1,4 +1,4 @@
-use crate::proto::Paint;
+use crate::proto::{Paint, ScreenRow};
 use vt100::Color;
 
 pub fn row_runs(screen: &vt100::Screen, row: u16, cols: u16) -> Vec<Paint> {
@@ -27,6 +27,70 @@ pub fn row_runs(screen: &vt100::Screen, row: u16, cols: u16) -> Vec<Paint> {
         col += width;
     }
     runs
+}
+
+/// 按目标尺寸生成推给某个客户端的屏幕帧。PTY 拿的是 controller 的尺寸，
+/// 比它窄的客户端要拿到折行重排后的内容，而不是右边被裁掉一截。
+/// 返回 (行, 光标 [x, y], 是否隐藏光标, 鼠标上报是否开着)。
+pub fn frame(screen: &vt100::Screen, cols: u16, rows: u16) -> (Vec<ScreenRow>, [u16; 2], bool, bool) {
+    let (src_rows, src_cols) = screen.size();
+    let cols = cols.max(1);
+    let mut out: Vec<Vec<Paint>> = Vec::new();
+    let mut row_start: Vec<usize> = Vec::new();
+    for row in 0..src_rows {
+        let runs = row_runs(screen, row, src_cols);
+        row_start.push(out.len());
+        if cols >= src_cols {
+            out.push(runs);
+        } else {
+            out.extend(split_runs(&runs, cols));
+        }
+    }
+    let (cy, cx) = screen.cursor_position();
+    let base = row_start.get(cy as usize).copied().unwrap_or(out.len());
+    let cursor_row = base as u32 + (cx as usize / cols as usize) as u32;
+    let cursor_col = cx % cols;
+    // 先去掉尾部空段再底部对齐：刚启动的 shell 内容在屏幕顶部、下面全是空行，
+    // 直接取“最后 rows 段”会裁出一片空白。
+    let blank = |runs: &Vec<Paint>| runs.iter().all(|r| r.text.trim().is_empty());
+    while out.last().map(blank).unwrap_or(false) {
+        out.pop();
+    }
+    let skip = out.len().saturating_sub(rows as usize);
+    let mut lines: Vec<Vec<Paint>> = out[skip..].to_vec();
+    while lines.len() < rows as usize {
+        lines.insert(0, Vec::new());
+    }
+    let extra = (rows as usize).saturating_sub(out.len().min(rows as usize)) as u32;
+    let y = (cursor_row.saturating_sub(skip as u32) + extra).min(rows.saturating_sub(1) as u32) as u16;
+    (
+        lines.into_iter().map(ScreenRow::Runs).collect(),
+        [cursor_col, y],
+        screen.hide_cursor(),
+        screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None,
+    )
+}
+
+/// 把一行 runs 按目标宽度折成多行，保留每段的颜色属性。
+fn split_runs(runs: &[Paint], width: u16) -> Vec<Vec<Paint>> {
+    let width = width.max(1);
+    let mut lines: Vec<Vec<Paint>> = Vec::new();
+    let mut current: Vec<Paint> = Vec::new();
+    let mut used = 0u16;
+    for run in runs {
+        for ch in run.text.chars() {
+            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1).max(1) as u16;
+            // 宽字符塞不进最后一列时整段换行，否则会切出半个字。
+            if used + w > width {
+                lines.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            push_run(&mut current, &ch.to_string(), run.fg, run.bg, run.bold, run.reverse, w);
+            used += w;
+        }
+    }
+    lines.push(current);
+    lines
 }
 
 fn push_run(runs: &mut Vec<Paint>, text: &str, fg: Option<[u8; 3]>, bg: Option<[u8; 3]>, bold: bool, reverse: bool, width: u16) {
