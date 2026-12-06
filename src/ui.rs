@@ -34,6 +34,8 @@ struct View {
     pending_click: Option<(u16, u16)>,
     /// 鼠标全权交给 pane 里的程序（pi 自己拖选文本时用 prefix+m 切）。
     mouse_passthrough: bool,
+    /// 复制反馈是成功还是失败，决定 toast 的边框颜色。
+    status_ok: bool,
     selection: Option<(u16, u16, u16, u16)>,
     /// 复制结果的提示，几秒后自动消失。
     status: String,
@@ -66,6 +68,7 @@ impl View {
             selecting: None,
             pending_click: None,
             mouse_passthrough: false,
+            status_ok: true,
             selection: None,
             status: String::new(),
             status_at: None,
@@ -872,12 +875,8 @@ fn draw(f: &mut ratatui::Frame, view: &mut View) {
         clear_cells(f.buffer_mut(), rect);
         f.render_widget(tab_menu(view.menu_hover, rect.width), rect);
     }
-    if !view.status.is_empty() && view.status_at.is_some_and(|at| at.elapsed() < Duration::from_secs(4)) {
-        let rect = Rect::new(side, area.height.saturating_sub(1), area.width.saturating_sub(side), 1);
-        f.render_widget(
-            Paragraph::new(view.status.clone()).style(Style::default().fg(Color::Black).bg(Color::Rgb(137, 180, 250))),
-            rect,
-        );
+    if !view.status.is_empty() && view.status_at.is_some_and(|at| at.elapsed() < COPY_TOAST_SECS) {
+        render_copy_toast(f, copy_toast_rect(area, &view.status), &view.status, view.status_ok);
     } else if view.mouse_passthrough {
         let rect = Rect::new(side, area.height.saturating_sub(1), area.width.saturating_sub(side), 1);
         f.render_widget(
@@ -1077,8 +1076,60 @@ fn slice_row(runs: &[Paint], from: u16, to: u16) -> String {
     out.trim_end().to_string()
 }
 
+/// 复制反馈的样式跟 herdr 对齐：底部居中、宽 = 文案长 + 4、高 3 行、绿色边框、
+/// `● 加粗文案`，持续 2 秒（herdr 的 copy_feedback_deadline）。
+const COPY_TOAST_SECS: Duration = Duration::from_secs(2);
+
+fn copy_toast_rect(area: Rect, message: &str) -> Rect {
+    if area.width == 0 || area.height == 0 {
+        return Rect::default();
+    }
+    // +4 = 左右边框 2 + `● ` 前缀 2，和 herdr 的 content_width + 4 对应；
+    // 但必须按显示宽度算：一个汉字占 2 列，用字符数会窄一半。
+    let content = unicode_width::UnicodeWidthStr::width(message) as u16;
+    let width = (content + 4).min(area.width);
+    let height = 3u16.min(area.height);
+    Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height),
+        width,
+        height,
+    )
+}
+
+fn render_copy_toast(f: &mut ratatui::Frame, rect: Rect, message: &str, ok: bool) {
+    if rect.width < 2 || rect.height < 3 {
+        return;
+    }
+    // 成功绿、失败红：herdr 的 toast 用绿色边框，失败再沿用绿色就是误导。
+    let green = if ok { Color::Rgb(166, 227, 161) } else { Color::Rgb(243, 139, 168) };
+    let panel = Color::Rgb(30, 32, 48);
+    let text = Color::Rgb(205, 214, 244);
+    // 先清格子：不清的话 toast 会和底下的 pane 内容叠在一起（help 面板踩过同一个坑）。
+    clear_cells(f.buffer_mut(), rect);
+    let block = Block::bordered()
+        .border_style(Style::default().fg(green))
+        .style(Style::default().bg(panel));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let line = Line::from(vec![
+        Span::styled("●", Style::default().fg(green).bg(panel)),
+        Span::raw(" "),
+        Span::styled(message.to_string(), Style::default().fg(text).bg(panel).add_modifier(Modifier::BOLD)),
+    ]);
+    f.render_widget(Paragraph::new(line), inner);
+}
+
 fn report_copy(view: &mut View, result: Result<String, String>) {
-    view.status = result.unwrap_or_else(|err| err);
+    let (message, ok) = match result {
+        Ok(_) => ("已复制到剪贴板".to_string(), true),
+        Err(err) => (err, false),
+    };
+    view.status = message;
+    view.status_ok = ok;
     view.status_at = Some(std::time::Instant::now());
 }
 
@@ -1301,7 +1352,7 @@ fn fit(s: &str, width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit, mouse_prefix, overlay_takes_key, pane_mouse_report, render_help, View};
+    use super::{copy_toast_rect, fit, mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast, render_help, View};
     use crossterm::event::{MouseButton, MouseEventKind};
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
@@ -1355,6 +1406,40 @@ mod tests {
         assert_eq!(pane_mouse_report(MouseEventKind::Drag(MouseButton::Left), 0, 0).as_deref(), Some("\x1b[<32;1;1M"));
         assert_eq!(pane_mouse_report(MouseEventKind::ScrollDown, 0, 0).as_deref(), Some("\x1b[<65;1;1M"));
         assert_eq!(pane_mouse_report(MouseEventKind::Moved, 0, 0), None);
+    }
+
+    #[test]
+    fn copy_toast_is_bottom_centered_like_herdr() {
+        let area = Rect::new(0, 0, 100, 30);
+        let rect = copy_toast_rect(area, "已复制到剪贴板");
+        // 7 个汉字 = 14 列，加 `● ` 2 列和边框 2 列 = 18。
+        assert_eq!(rect.width, 18);
+        assert_eq!(rect.height, 3);
+        assert_eq!(rect.x, (100 - 18) / 2);
+        assert_eq!(rect.bottom(), 30);
+        // 英文短文案也按同样的 +4 规则。
+        assert_eq!(copy_toast_rect(area, "copied").width, 10);
+    }
+
+    #[test]
+    fn copy_toast_covers_old_cells() {
+        let mut term = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        let message = "已复制到剪贴板";
+        term.draw(|f| {
+            for row in 0..f.area().height {
+                f.buffer_mut().set_string(0, row, &"X".repeat(60), Style::default());
+            }
+            let rect = copy_toast_rect(f.area(), message);
+            render_copy_toast(f, rect, message, true);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let rect = copy_toast_rect(Rect::new(0, 0, 60, 20), message);
+        for row in rect.y..rect.bottom() {
+            for col in rect.x..rect.right() {
+                assert_ne!(buf[(col, row)].symbol(), "X", "toast ({col},{row}) 透出底下的内容");
+            }
+        }
     }
 
     #[test]
