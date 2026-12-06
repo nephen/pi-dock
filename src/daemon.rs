@@ -21,10 +21,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SOCK_NAME: &str = "pi-dock.sock";
 const HANDOFF_SOCK_NAME: &str = "handoff.sock";
+const LOG_NAME: &str = "pi-dock.log";
+/// 日志上限：上次调试代码无限追加到 /tmp 的教训不能重演。
+const LOG_MAX_BYTES: u64 = 1_000_000;
 const LOCK_NAME: &str = "pi-dock.lock";
 const LAYOUT_NAME: &str = "layout.json";
 /// 最近这段时间里 hook 报过，才让 /proc 扫描下岗；过期就重新扫。
@@ -462,6 +465,21 @@ impl World {
     }
 
     /// 所有客户端都在看的 tab 集合里有没有这个（屏幕要推给它们）。
+    /// 诊断日志：多屏幕尺寸/焦点问题靠它分辨“谁改了 PTY”和“谁被忽略”。
+    /// 写入失败绝不影响主流程。
+    fn log(&self, what: &str) {
+        let Some(dir) = self.path.parent() else { return };
+        let path = dir.join(LOG_NAME);
+        if path.metadata().map(|m| m.len() > LOG_MAX_BYTES).unwrap_or(false) {
+            let _ = fs::remove_file(&path);
+        }
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let Ok(mut file) = OpenOptions::new().create(true).append(true).mode(0o600).open(&path) else {
+            return;
+        };
+        let _ = writeln!(file, "{stamp} {what}");
+    }
+
     fn any_view_is(&self, id: u64) -> bool {
         self.clients.iter().any(|c| c.view == id)
     }
@@ -479,6 +497,7 @@ impl World {
         let (cols, rows) = (cols.max(20), rows.max(6));
         self.pane = (cols, rows);
         let view = self.layout.focused;
+        self.log(&format!("client {id} open cols={cols} rows={rows} view={view}"));
         self.clients.push(Client { id, stream, cols, rows, view });
         self.touch_geometry(id, view, cols, rows);
         // 新客户端必须立刻拿到一份 layout，否则 view.ready 一直 false，
@@ -493,14 +512,17 @@ impl World {
         let alive = |id: u64| self.clients.iter().any(|c| c.id == id);
         match self.controller.get(&tab).copied() {
             None => {
+                self.log(&format!("tab {tab} controller -> client {from} ({cols}x{rows}) 新定"));
                 self.controller.insert(tab, from);
                 self.resize_tab(tab, cols, rows);
             }
-            Some(owner) if owner == from || !alive(owner) => {
+            Some(owner) if owner == from => self.resize_tab(tab, cols, rows),
+            Some(owner) if !alive(owner) => {
+                self.log(&format!("tab {tab} controller 客户端 {owner} 已断开 -> 转交 {from} ({cols}x{rows})"));
                 self.controller.insert(tab, from);
                 self.resize_tab(tab, cols, rows);
             }
-            Some(_) => {}
+            Some(owner) => self.log(&format!("忽略 client {from} 对 tab {tab} 的 {cols}x{rows}（controller 是 {owner}）")),
         }
     }
 
@@ -513,10 +535,12 @@ impl World {
         tab.parser.set_size(rows, cols);
         tab.cols = cols;
         tab.rows = rows;
+        self.log(&format!("tab {id} PTY 改为 {cols}x{rows}"));
         self.dirty_screen = true;
     }
 
     fn set_view(&mut self, from: u64, tab: u64) {
+        self.log(&format!("client {from} 视图 -> tab {tab}"));
         if let Some(client) = self.clients.iter_mut().find(|c| c.id == from) {
             client.view = tab;
         }
