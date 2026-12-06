@@ -138,6 +138,14 @@ impl Screen {
     }
 }
 
+/// 目录必须带 tag：测试并行跑，共用一个目录时先结束的会把别人的 socket 删掉。
+fn dir_for(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("pi-dock-multiscreen-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 fn daemon_with_two_tabs(tag: &str) -> (Daemon, Vec<u64>) {
     // 目录必须带 tag：三个测试并行跑，共用一个目录时先结束的会把别人的 socket 删掉。
     let dir = std::env::temp_dir().join(format!("pi-dock-multiscreen-{tag}-{}", std::process::id()));
@@ -209,6 +217,32 @@ fn each_screen_can_follow_its_own_tab() {
     let text_b = b.text();
     assert!(text_a.contains("屏幕A") && !text_a.contains("屏幕B"), "屏幕 A 该只看 tab{}\n{}", ids[0], text_a);
     assert!(text_b.contains("屏幕B") && !text_b.contains("屏幕A"), "屏幕 B 该只看 tab{}\n{}", ids[1], text_b);
+}
+
+#[test]
+fn the_screen_you_type_on_takes_over_the_pty() {
+    // 回归：笔记本先连上成了 controller，台式机后连，敲键盘也被“先到先得”的锁忽略，
+    // 结果右边 140 列全是空白。现在谁在敲键盘，PTY 就跟谁的尺寸。
+    let dir = dir_for("takeover");
+    let d = Daemon::spawn(dir);
+    let mut laptop = Screen::open(&d.dir, 60, 20);
+    std::thread::sleep(Duration::from_secs(4));
+    laptop.input("stty size");
+    std::thread::sleep(Duration::from_millis(900));
+    let first = laptop.text();
+    assert!(first.contains("20 60"), "先连的笔记本该定下 PTY 尺寸：\n{first}");
+
+    let mut desk = Screen::open(&d.dir, 140, 40);
+    std::thread::sleep(Duration::from_millis(600));
+    desk.input("stty size");
+    std::thread::sleep(Duration::from_millis(1200));
+    let after = desk.text();
+    assert!(after.contains("40 140"), "在台式机上敲键盘后 PTY 没跟过去：\n{after}");
+
+    // 笔记本不能因此被裁：它收到的行宽必须 ≤ 自己的 60 列。
+    let widths = laptop.widths();
+    let too_wide: Vec<usize> = widths.iter().copied().filter(|w| *w > 60).collect();
+    assert!(too_wide.is_empty(), "笔记本收到了超过自己宽度的行（没重排）: {too_wide:?}");
 }
 
 #[test]

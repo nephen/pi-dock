@@ -75,6 +75,8 @@ struct Client {
     rows: u16,
     /// 这个客户端正在看的 tab。多屏幕各看各的，不再共用一个全局焦点。
     view: u64,
+    /// 最后一次收到它输入的时刻 —— 谁在敲键盘，PTY 就跟谁的尺寸。
+    last_active: Instant,
 }
 
 struct World {
@@ -480,6 +482,22 @@ impl World {
         let _ = writeln!(file, "{stamp} {what}");
     }
 
+    /// 谁在敲键盘，PTY 就跟谁的尺寸（tmux / herdr 的 foreground 语义）。
+    /// 之前是“先到先得”：笔记本先连就把台式机锁在 80 列，右边全是空白。
+    fn note_activity(&mut self, from: u64, tab: u64) {
+        if let Some(client) = self.clients.iter_mut().find(|c| c.id == from) {
+            client.last_active = Instant::now();
+        }
+        if self.controller.get(&tab) == Some(&from) {
+            return;
+        }
+        let size = self.clients.iter().find(|c| c.id == from).map(|c| (c.cols, c.rows));
+        let Some((cols, rows)) = size else { return };
+        self.log(&format!("tab {tab} controller 转交给正在输入的 client {from} ({cols}x{rows})"));
+        self.controller.insert(tab, from);
+        self.resize_tab(tab, cols, rows);
+    }
+
     fn any_view_is(&self, id: u64) -> bool {
         self.clients.iter().any(|c| c.view == id)
     }
@@ -498,7 +516,7 @@ impl World {
         self.pane = (cols, rows);
         let view = self.layout.focused;
         self.log(&format!("client {id} open cols={cols} rows={rows} view={view}"));
-        self.clients.push(Client { id, stream, cols, rows, view });
+        self.clients.push(Client { id, stream, cols, rows, view, last_active: Instant::now() });
         self.touch_geometry(id, view, cols, rows);
         // 新客户端必须立刻拿到一份 layout，否则 view.ready 一直 false，
         // 界面就卡在「连接中…」（重构后差点漏掉这条，是 handoff_live 拓出来的）。
@@ -544,6 +562,8 @@ impl World {
         if let Some(client) = self.clients.iter_mut().find(|c| c.id == from) {
             client.view = tab;
         }
+        // 切 tab 也算“在看这个 tab”，拿回尺寸话语权。
+        self.note_activity(from, tab);
         // 全局 focused 仍跟着走：layout.json 的 focused 决定重启时哪个 tab 自动拉起。
         self.layout.focused = tab;
         let (cols, rows) = self.client_size(from);
@@ -581,6 +601,7 @@ impl World {
             }
             ClientMsg::Input { data } => {
                 if let Some(id) = view {
+                    self.note_activity(from, id);
                     if let Some(tab) = self.tabs.get_mut(&id) {
                         tab.state = osc::after_input(&tab.state).to_string();
                         let _ = tab.writer.write_all(data.as_bytes());
