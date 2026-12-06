@@ -128,13 +128,23 @@ pub fn run_server_at(dir: &Path, start: Start) -> Result<(), String> {
                 .layout
                 .tabs
                 .iter()
-                .map(|t| (t.id, t.cwd.clone(), t.session.clone()))
+                .map(|t| (t.id, t.cwd.clone(), t.session.clone(), t.last_state.clone()))
                 .collect();
             if specs.is_empty() {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/root"));
                 world.spawn(cwd.to_string_lossy().into_owned(), None, Vec::new())?;
             } else {
-                for (id, cwd, session) in specs {
+                // 按需恢复：只拉起 focused 和上次正在跑的那几个，其余等用户切过去再 spawn。
+                // 12 个 tab 全恢复就是 12 个 pi 进程≈ 3 GB，实测会把机器顶到卡死。
+                world.order = specs.iter().map(|s| s.0).collect();
+                let focus = world.layout.focused;
+                let mut to_start: Vec<_> = specs.iter().filter(|(id, _, _, st)| *id == focus || st == "working").cloned().collect();
+                if to_start.is_empty() {
+                    if let Some(first) = specs.first() {
+                        to_start.push(first.clone());
+                    }
+                }
+                for (id, cwd, session, _) in to_start {
                     if let Err(err) = world.spawn_existing(id, cwd, session) {
                         eprintln!("pi-dock: 标签 {id} 没拉起来: {err}");
                     }
@@ -416,12 +426,24 @@ impl World {
                 }
             }
             ClientMsg::Focus { id } => {
-                if self.tabs.contains_key(&id) {
-                    self.layout.focused = id;
-                    self.resize_one(id);
-                    self.dirty_layout = true;
-                    self.dirty_screen = true;
+                if !self.tabs.contains_key(&id) {
+                    // 按需恢复的 tab 是“只有布局、没有进程”的：切过来才拉起。
+                    let spec = self
+                        .layout
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(|t| (t.cwd.clone(), t.session.clone()));
+                    let Some((cwd, session)) = spec else { return };
+                    if let Err(err) = self.spawn_existing(id, cwd, session) {
+                        eprintln!("pi-dock: 标签 {id} 没拉起来: {err}");
+                        return;
+                    }
                 }
+                self.layout.focused = id;
+                self.resize_one(id);
+                self.dirty_layout = true;
+                self.dirty_screen = true;
             }
             ClientMsg::New { args } => {
                 let cwd = self.focused_cwd();
@@ -680,6 +702,16 @@ impl World {
     }
 
     fn persist(&mut self) {
+        // 落盘前把运行态抄进布局：重启时靠 last_state 决定哪几个 tab 要自动拉起，
+        // 靠 last_summary 让未启动的 tab 在侧栏还认得出自己是谁。
+        for meta in self.layout.tabs.iter_mut() {
+            if let Some(tab) = self.tabs.get(&meta.id) {
+                meta.last_state = tab.state.clone();
+                if !tab.summary.last_user.is_empty() {
+                    meta.last_summary = tab.summary.last_user.clone();
+                }
+            }
+        }
         if layout::save(&self.path, &self.layout).is_ok() {
             self.dirty_layout = false;
         }
@@ -699,8 +731,31 @@ impl World {
         });
         ids.iter()
             .filter_map(|id| {
-                let tab = self.tabs.get(id)?;
                 let meta = self.layout.tabs.iter().find(|t| t.id == *id)?;
+                let Some(tab) = self.tabs.get(id) else {
+                    // 未启动的 tab 也必须出现在侧栏，否则用户切不过去。
+                    let name = meta
+                        .manual_name
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| osc::useful_title(&meta.auto_title))
+                        .or_else(|| osc::useful_title(&meta.last_summary))
+                        .unwrap_or_else(|| id.to_string());
+                    let summary = if meta.last_summary.is_empty() {
+                        "切过来才拉起 pi".to_string()
+                    } else {
+                        meta.last_summary.clone()
+                    };
+                    return Some(Card {
+                        id: *id,
+                        name,
+                        state: "未启动".into(),
+                        model: String::new(),
+                        activity: "未启动".into(),
+                        summary,
+                        memory: String::new(),
+                    });
+                };
                 let name = meta
                     .manual_name
                     .clone()
@@ -715,6 +770,7 @@ impl World {
                     model: tab.summary.model.clone(),
                     activity: jsonl::activity(tab.mtime, tab.state.contains("已退出"), now),
                     summary,
+                    memory: memory_label(rss_of_tree(tab.pid)),
                 })
             })
             .collect()
@@ -859,6 +915,8 @@ mod tests {
             auto_title: String::new(),
             args: Vec::new(),
             last_seq: 0,
+            last_state: String::new(),
+            last_summary: String::new(),
         };
         assert!(!hook_owns_session(&meta)); // 还没上报：继续扫
         meta.last_seq = 100;
@@ -1029,6 +1087,49 @@ fn seq_is_fresh(seq: Option<u64>, last: u64) -> bool {
     match seq {
         Some(s) if s != 0 => s > last,
         _ => true,
+    }
+}
+
+/// 这个 tab 的进程树 RSS 合计（KB）。侧栏用它告诉你哪个 tab 在吃内存。
+fn rss_of_tree(pid: u32) -> u64 {
+    let mut stack = vec![pid];
+    let mut total = 0u64;
+    let mut guard = 0usize;
+    while let Some(p) = stack.pop() {
+        guard += 1;
+        if guard > 64 {
+            break; // 防住意外的深树
+        }
+        total += rss_of_pid(p);
+        if let Ok(text) = fs::read_to_string(format!("/proc/{p}/task/{p}/children")) {
+            for child in text.split_whitespace().filter_map(|x| x.parse::<u32>().ok()) {
+                stack.push(child);
+            }
+        }
+    }
+    total
+}
+
+fn rss_of_pid(pid: u32) -> u64 {
+    let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return 0;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn memory_label(kb: u64) -> String {
+    if kb == 0 {
+        return String::new();
+    }
+    if kb >= 1024 * 1024 {
+        format!("{:.1}G", kb as f64 / 1_048_576.0)
+    } else {
+        format!("{}M", kb / 1024)
     }
 }
 

@@ -28,6 +28,13 @@ pub struct Tab {
     /// 不再靠 /proc 扫描和屏幕猜。
     #[serde(default)]
     pub last_seq: u64,
+    /// 上次退出 daemon 时的状态。"working" 的 tab 重启后会自动拉起，
+    /// 其余按需启动（切过去才 spawn），省内存。
+    #[serde(default)]
+    pub last_state: String,
+    /// 上次的最后一条用户消息，未启动的 tab 也能在侧栏认出自己是谁。
+    #[serde(default)]
+    pub last_summary: String,
 }
 
 impl Layout {
@@ -53,6 +60,8 @@ impl Layout {
             auto_title: String::new(),
             args: Vec::new(),
             last_seq: 0,
+            last_state: String::new(),
+            last_summary: String::new(),
         });
         self.focused = id;
         id

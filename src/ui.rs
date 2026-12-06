@@ -723,8 +723,8 @@ mod card_tests {
     fn click_row_maps_to_card() {
         let mut view = View::new();
         view.cards = vec![
-            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new() },
-            Card { id: 5, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new() },
+            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory: String::new() },
+            Card { id: 5, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory: String::new() },
         ];
         assert_eq!(card_at(&view, 1), Some(1));
         assert_eq!(card_at(&view, 5), Some(5));
@@ -917,12 +917,16 @@ fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
         };
         let sub = if on { Style::default().fg(Color::Black).bg(Color::White) } else { Style::default().fg(muted) };
         lines.push(side_line(&format!("{} {}", icon(&card.state), display_name(&card.name)), title, text_w));
-        let mid = match (card.model.is_empty(), card.activity.as_str()) {
+        let mut mid = match (card.model.is_empty(), card.activity.as_str()) {
             (true, "" | "—") => String::new(),
             (true, activity) => activity.to_string(),
             (false, "" | "—") => card.model.clone(),
             (false, activity) => format!("{}  {}", card.model, activity),
         };
+        // 内存跟在第二行末尾：侧栏卡片固定 4 行，card_at() 按 4 行算索引，不能加行。
+        if !card.memory.is_empty() {
+            mid = if mid.is_empty() { card.memory.clone() } else { format!("{mid}  {}", card.memory) };
+        }
         lines.push(side_line(&format!("  {mid}"), sub, text_w));
         lines.push(side_line(&format!("  {}", card.summary), sub, text_w));
         lines.push(side_line("", Style::default(), text_w));
@@ -1319,6 +1323,7 @@ fn icon(state: &str) -> &'static str {
         "blocked" => "‖",
         "done" | "error" => "✓",
         "dead" => "×",
+        "未启动" => "◌",
         _ => "○",
     }
 }

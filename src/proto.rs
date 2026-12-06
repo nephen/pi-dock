@@ -18,6 +18,9 @@ pub struct Paint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Card {
     pub id: u64,
+    /// 这个 tab 的进程树 RSS，例如 "312M"。未启动的 tab 为空。
+    #[serde(default)]
+    pub memory: String,
     pub name: String,
     pub state: String,
     pub model: String,
