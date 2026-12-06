@@ -1,7 +1,13 @@
 [package]
 name = "pi-dock"
-version = "0.1.0"
+version = "0.1.2+32"
 edition = "2021"
+description = "Terminal dock for pi sessions: one daemon owns the PTYs, any number of terminals attach to the same live sessions"
+license = "MIT"
+repository = "https://github.com/nephen/pi-dock"
+readme = "README.md"
+keywords = ["terminal", "tui", "pty", "tmux", "pi"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 base64 = "0.22"

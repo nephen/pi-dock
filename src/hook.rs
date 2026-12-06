@@ -95,7 +95,7 @@ pub fn hook_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("PI_DOCK_HOOK_DIR") {
         return PathBuf::from(dir).join(HOOK_FILE);
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/root"));
+    let home = crate::home_dir();
     home.join(".pi/agent/extensions").join(HOOK_FILE)
 }
 

@@ -1,15 +1,20 @@
-use crate::daemon;
+use crate::{daemon, home_dir};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// 源码目录。pi-dock 没有发布服务器，update = 本地重新构建。
+/// 发布仓库和产物名。`pi-dock update` 默认从这里下载预编译二进制，
+/// 目标机器不需要 Rust 工具链。
+pub const REPO: &str = "nephen/pi-dock";
+pub const ASSET: &str = "pi-dock-x86_64-linux.tar.gz";
+
+/// 源码目录，只在使用 `pi-dock update --source` 或下载失败回落时才需要。
 pub fn source_dir() -> Result<PathBuf, String> {
     let dir = std::env::var_os("PI_DOCK_SRC")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/root/pi-dock"));
+        .unwrap_or_else(|| home_dir().join("pi-dock"));
     if dir.join("Cargo.toml").is_file() {
         Ok(dir)
     } else {
@@ -18,20 +23,103 @@ pub fn source_dir() -> Result<PathBuf, String> {
 }
 
 fn cargo_bin() -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/root"));
-    for cand in [home.join(".cargo/bin/cargo"), PathBuf::from("/root/.cargo/bin/cargo"), PathBuf::from("cargo")] {
-        let ok = Command::new(&cand)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if ok {
-            return Ok(cand);
+    // "跑不起来"和"没装"要分开报：rustup 的 cargo 是 shim，HOME 或 default toolchain
+    // 不对时它能启动但退出码非 0，笼统说"找不到 cargo"会把人查到别处去。
+    let mut present_but_broken: Option<(PathBuf, String)> = None;
+    for cand in [home_dir().join(".cargo/bin/cargo"), PathBuf::from("cargo")] {
+        let mut cmd = Command::new(&cand);
+        cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        match cmd.output() {
+            Err(_) => continue,
+            Ok(out) if out.status.success() => return Ok(cand),
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().lines().next().unwrap_or("").to_string();
+                present_but_broken = Some((cand, err));
+            }
         }
     }
-    Err("找不到 cargo，装 Rust 工具链或手动 build 后再跑".into())
+    if let Some((cand, err)) = present_but_broken {
+        return Err(format!("{} 存在但跑不起来：{err}", cand.display()));
+    }
+    Err("找不到 cargo：源码构建需要 Rust 工具链（默认走预编译产物下载，不需要它）".into())
+}
+
+/// 从 `--version` 的输出里取版本号。"pi-dock 0.1.2+31" -> "0.1.2+31"。
+/// update 靠它判断"是不是已经最新"，解析错了就会白装或漏装。
+pub fn parse_version(text: &str) -> Option<String> {
+    // 只认数字开头的 token。否则某个不打印版本号的二进制（老版本没有 --version）
+    // 会把程序名 "pi-dock" 当成版本，两边相等 → update 永远误判"已是最新"。
+    let last = text.trim().split_whitespace().last()?.trim();
+    last.chars().next().filter(|c| c.is_ascii_digit())?;
+    Some(last.to_string())
+}
+
+/// 跑 `bin --version`，拿到版本号。
+pub fn version_of(bin: &Path) -> Option<String> {
+    let out = Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// 从 GitHub Releases 下载最新产物并解出来，返回可执行文件路径。
+/// 代理交给 curl：它会读 HTTPS_PROXY，也可以用 PI_DOCK_PROXY 显式指定。
+pub fn download() -> Result<PathBuf, String> {
+    let url = format!("https://github.com/{REPO}/releases/latest/download/{ASSET}");
+    let tmp = std::env::temp_dir().join(format!("pi-dock-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("建临时目录: {e}"))?;
+    let archive = tmp.join(ASSET);
+
+    if Command::new("curl").arg("--version").stdout(Stdio::null()).status().is_err() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err("没有 curl".into());
+    }
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsSL", "--retry", "2", "--connect-timeout", "8", "--max-time", "120"]);
+    if let Some(proxy) = std::env::var_os("PI_DOCK_PROXY") {
+        cmd.arg("--proxy").arg(proxy);
+    }
+    let status = cmd
+        .arg("-o")
+        .arg(&archive)
+        .arg(&url)
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|e| format!("跑 curl: {e}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(format!("下载失败：{url}"));
+    }
+    let status = Command::new("tar")
+        .args(["xzf"])
+        .arg(&archive)
+        .arg("-C")
+        .arg(&tmp)
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|e| format!("跑 tar: {e}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err("产物解压失败（包可能坏了）".into());
+    }
+    let bin = tmp.join("pi-dock");
+    if !bin.is_file() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err("产物里没有 pi-dock 可执行文件".into());
+    }
+    // 立刻验一次：平台不对（比如 macOS 上下了 Linux 包）在这里就拦住，
+    // 而不是换完二进制才发现 daemon 起不来。
+    if version_of(&bin).is_none() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err("下载的二进制跑不起来（平台不对？）".into());
+    }
+    Ok(bin)
 }
 
 pub fn build(src: &Path, cargo: &Path) -> Result<PathBuf, String> {
@@ -129,10 +217,34 @@ pub fn restart(dir: &Path, bin: &Path) -> Result<(), String> {
     }
 }
 
-pub fn run(assume_yes: bool, via_handoff: bool) -> Result<(), String> {
+pub fn run(assume_yes: bool, via_handoff: bool, from_source: bool) -> Result<(), String> {
     let dir = crate::dock_dir();
-    let src = source_dir()?;
-    let cargo = cargo_bin()?;
+    let current = std::env::current_exe().map_err(|e| e.to_string())?;
+    let now = version_of(&current).unwrap_or_else(|| "未知".into());
+
+    // 新二进制先拿到手：下载/构建都不会影响正在跑的会话，等真要替换时才检查 busy。
+    let new_bin = if from_source {
+        let (src, cargo) = (source_dir()?, cargo_bin()?);
+        println!("从源码构建 {} …", src.display());
+        build(&src, &cargo)?
+    } else {
+        println!("下载最新产物（github.com/{REPO}）…  当前版本 {now}");
+        match download() {
+            Ok(bin) => bin,
+            Err(e) => {
+                println!("下载没成（{e}），改用本地源码构建。");
+                let (src, cargo) = (source_dir()?, cargo_bin()?);
+                build(&src, &cargo)?
+            }
+        }
+    };
+    let got = version_of(&new_bin).unwrap_or_default();
+    if !from_source && got == now && std::env::var_os("PI_DOCK_FORCE").is_none() {
+        let _ = std::fs::remove_dir_all(new_bin.parent().unwrap_or(std::path::Path::new("/tmp")));
+        println!("已经是 {now}，什么都没动。（要重装就 PI_DOCK_FORCE=1 pi-dock update，要源码构建用 --source）");
+        return Ok(());
+    }
+    println!("新版本：{now} → {got}");
 
     let before = cards(&dir).unwrap_or_default();
     let busy = busy(&before);
@@ -154,9 +266,6 @@ pub fn run(assume_yes: bool, via_handoff: bool) -> Result<(), String> {
         }
     }
 
-    println!("构建 {} …", src.display());
-    let built = build(&src, &cargo)?;
-    let current = std::env::current_exe().map_err(|e| e.to_string())?;
     if let Some(backup) = backup_layout(&dir)? {
         println!("已备份布局：{}", backup.display());
     }
@@ -165,13 +274,13 @@ pub fn run(assume_yes: bool, via_handoff: bool) -> Result<(), String> {
         // 顺序很重要：先让旧 daemon 暂停读线程并开 handoff socket，再换二进制、
         // 起新 daemon 去领 fd。旧 daemon 只有在 new 端把读写端都 dup 好之后才会 commit。
         let (handoff_sock, token) = begin_handoff(&dir)?;
-        swap_binary(&built, &current)?;
+        swap_binary(&new_bin, &current)?;
         println!("已替换 {}", current.display());
         spawn_import(&current, &dir, &handoff_sock, &token)?;
         return wait_taken(&dir, &handoff_sock, before.len());
     }
 
-    swap_binary(&built, &current)?;
+    swap_binary(&new_bin, &current)?;
     println!("已替换 {}", current.display());
     restart(&dir, &current)?;
     let after = cards(&dir).unwrap_or_default();

@@ -158,7 +158,7 @@ pub fn run_server_at(dir: &Path, start: Start) -> Result<(), String> {
                 .map(|t| (t.id, t.cwd.clone(), t.session.clone(), t.last_state.clone()))
                 .collect();
             if specs.is_empty() {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/root"));
+                let cwd = std::env::current_dir().unwrap_or_else(|_| crate::home_dir());
                 world.spawn(cwd.to_string_lossy().into_owned(), None, Vec::new())?;            } else {
                 // 默认全部恢复：pi-mobile 要能在手机上看到并接管所有会话，
                 // 只留 focused 的话其他会话就没有活进程。
@@ -794,7 +794,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
             .iter()
             .find(|t| Some(t.id) == id)
             .map(|t| t.cwd.clone())
-            .unwrap_or_else(|| "/root".into())
+            .unwrap_or_else(|| crate::home_dir().to_string_lossy().into_owned())
     }
 
     fn scan(&mut self) {
@@ -1521,8 +1521,10 @@ fn pi_bin() -> String {
     if in_path {
         return "pi".into();
     }
-    if Path::new("/root/.pi/agent/bin/pi").exists() {
-        "/root/.pi/agent/bin/pi".into()
+    // 有些安装方式不把 pi 放进 PATH（pi 自己装在 ~/.pi/agent/bin）。
+    let under_home = crate::home_dir().join(".pi/agent/bin/pi");
+    if under_home.is_file() {
+        under_home.to_string_lossy().into_owned()
     } else {
         "pi".into()
     }

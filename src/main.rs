@@ -50,7 +50,8 @@ fn dispatch() -> Result<(), String> {
         Some("update") => {
             let rest: Vec<String> = args.collect();
             let (yes, handoff) = flags(&rest);
-            update::run(yes, handoff)
+            let from_source = rest.iter().any(|a| a == "--source");
+            update::run(yes, handoff, from_source)
         }
         // 内部用：新 daemon 去旧 daemon 手里领 PTY。
         Some("--import-handoff") => {
@@ -59,9 +60,13 @@ fn dispatch() -> Result<(), String> {
             daemon::run_server_at(&dock_dir(), daemon::Start::Import { from: PathBuf::from(from), token })
         }
         Some("import-herdr") => import(args.any(|a| a == "--yes")),
+        Some("--version") => {
+            println!("pi-dock {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         Some("-h") | Some("--help") => {
             println!(
-                "pi-dock\n  打开界面，没有 daemon 时拉起它\n  stop\n  clip-test [文本]  诊断剪贴板链路（写一次再读回比对）\n  --view <名字>   标记这是哪台屏幕，重开后回到它自己的 tab（多屏幕各看各的）\n  --instance <名> 起一套独立的 pi-dock（独立 daemon+layout+socket），本地和远程各一套互不干扰\n  install-hook    装 pi 扩展，让会话自己报路径（需重启 daemon）\n  update [--yes]        重新构建→换二进制→重启 daemon（有 tab 在跑会先拦一下）\n  update --handoff      同上但不打断：把 PTY 交给新 daemon\n  uninstall-hook\n  import-herdr --yes   停掉 Herdr，把 session.json 写成 layout\n\n界面里 Ctrl+b c 新建终端。在里面自己运行 pi，例如 pi --ssh 170-container:/data/jax"
+                "pi-dock\n  打开界面，没有 daemon 时拉起它\n  stop\n  clip-test [文本]  诊断剪贴板链路（写一次再读回比对）\n  --view <名字>   标记这是哪台屏幕，重开后回到它自己的 tab（多屏幕各看各的）\n  --instance <名> 起一套独立的 pi-dock（独立 daemon+layout+socket），本地和远程各一套互不干扰\n  install-hook    装 pi 扩展，让会话自己报路径（需重启 daemon）\n  update            从 GitHub Releases 下载产物→换二进制→重启 daemon（有 tab 在跑会先拦一下）\n  update --handoff      同上但不打断：把 PTY 交给新 daemon\n  update --source       改用本地源码 cargo build（没网、或你改过代码）\n  --version             打印版本号\n  uninstall-hook\n  import-herdr --yes   停掉 Herdr，把 session.json 写成 layout\n\n界面里 Ctrl+b c 新建终端。在里面自己运行 pi，例如 pi --ssh 170-container:/data/jax"
             );
             Ok(())
         }
@@ -194,7 +199,7 @@ fn import(yes: bool) -> Result<(), String> {
     if !yes {
         return Err("这会先执行 herdr server stop。确认后加 --yes".into());
     }
-    let src = std::path::PathBuf::from("/root/.config/herdr/session.json");
+    let src = pi_dock::home_dir().join(".config/herdr/session.json");
     let text = std::fs::read_to_string(&src).map_err(|e| format!("读 {src:?}: {e}"))?;
     let imported = import_herdr::layout_from_herdr(&text)?;
     import_herdr::stop_herdr();

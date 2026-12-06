@@ -44,10 +44,11 @@ fn session_path(pane: &Value) -> Option<String> {
 }
 
 pub fn stop_herdr() {
-    let bin = if std::path::Path::new("/root/.local/bin/herdr").exists() {
-        "/root/.local/bin/herdr"
+    let user_bin = crate::home_dir().join(".local/bin/herdr");
+    let bin = if user_bin.is_file() {
+        user_bin.to_string_lossy().into_owned()
     } else {
-        "herdr"
+        "herdr".into()
     };
     let _ = Command::new(bin).args(["server", "stop"]).status();
 }
