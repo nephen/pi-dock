@@ -135,8 +135,14 @@ pi-dock update --source     # 从本地源码 cargo build（没网/要改代码�
 ```
 
 `update` 默认走预编译产物，目标机器不需要 Rust。下载失败会自动回落本地源码构建。
-网络要走代理就 `PI_DOCK_PROXY=http://127.0.0.1:8888 pi-dock update`（curl 也会自己读
-`HTTPS_PROXY`）。版本没变时它什么都不做，`PI_DOCK_FORCE=1` 可以强制重装。
+版本没变时它什么都不做，`PI_DOCK_FORCE=1` 可以强制重装。
+
+> **访问 GitHub 要走代理的机器**（国内直连 `objects.githubusercontent.com` 经常超时）：
+> `update` 底层用 curl，所以 `export HTTPS_PROXY=http://127.0.0.1:8888` 就生效；也可以用
+> `PI_DOCK_PROXY=http://127.0.0.1:8888 pi-dock update` 只对这次生效。下载失败会自动重试
+> 3 次（含 `SSL_read: unexpected eof` 这类抽风），都失败才回落源码构建。
+> 如果报的是"`cargo` 存在但跑不起来"，那是 rustup 没设 default toolchain 或 `HOME` 不对，
+> 不是没装 Rust。
 
 有 tab 正在跑的时候，普通 `update` 会**先拦下来**告诉你是哪几个（重启会打断它们），要么等它
 答完，要么明确加 `--yes`，要么用 `--handoff` 不打断。替换是原子的（同目录写临时文件再
