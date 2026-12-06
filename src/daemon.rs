@@ -134,19 +134,35 @@ pub fn run_server_at(dir: &Path, start: Start) -> Result<(), String> {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/root"));
                 world.spawn(cwd.to_string_lossy().into_owned(), None, Vec::new())?;
             } else {
-                // 按需恢复：只拉起 focused 和上次正在跑的那几个，其余等用户切过去再 spawn。
-                // 12 个 tab 全恢复就是 12 个 pi 进程≈ 3 GB，实测会把机器顶到卡死。
+                // 默认全部恢复：pi-mobile 要能在手机上看到并接管所有会话，
+                // 只留 focused 的话其他会话就没有活进程。
+                // 想省内存可以 PI_DOCK_ON_DEMAND=1 切回按需（代价是未启动的 tab 不活跃）。
                 world.order = specs.iter().map(|s| s.0).collect();
+                let on_demand = std::env::var("PI_DOCK_ON_DEMAND").is_ok_and(|v| v == "1");
                 let focus = world.layout.focused;
-                let mut to_start: Vec<_> = specs.iter().filter(|(id, _, _, st)| *id == focus || st == "working").cloned().collect();
+                let delay = std::env::var("PI_DOCK_STARTUP_DELAY_MS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(100);
+                let mut to_start: Vec<_> = specs
+                    .iter()
+                    .filter(|(id, _, _, st)| !on_demand || *id == focus || st == "working")
+                    .cloned()
+                    .collect();
                 if to_start.is_empty() {
                     if let Some(first) = specs.first() {
                         to_start.push(first.clone());
                     }
                 }
-                for (id, cwd, session, _) in to_start {
-                    if let Err(err) = world.spawn_existing(id, cwd, session) {
+                for (index, (id, cwd, session, _)) in to_start.iter().enumerate() {
+                    if let Err(err) = world.spawn_existing(*id, cwd.clone(), session.clone()) {
                         eprintln!("pi-dock: 标签 {id} 没拉起来: {err}");
+                        continue;
+                    }
+                    // 错峰启动：十几个 pi 同时 fork 再各自读几十 MB 的会话文件，
+                    // CPU/IO 峰值会把机器顶死。herdr 的 startup_per_agent_delay_ms 同理。
+                    if delay > 0 && index + 1 < to_start.len() {
+                        thread::sleep(Duration::from_millis(delay));
                     }
                 }
             }

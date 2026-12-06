@@ -22,14 +22,23 @@ impl Daemon {
 
     /// 带预置 layout.json 起 daemon 时用这个。
     pub fn spawn(dir: PathBuf) -> Daemon {
-        let child = Command::new(env!("CARGO_BIN_EXE_pi-dock"))
-            .arg("--server")
-            .env("PI_DOCK_DIR", &dir)
-            // 恢复命令里的 pi 换成 /bin/true：测试不需要真起会话。
+        Daemon::spawn_env(dir, &[])
+    }
+
+    /// 额外环境变量（测 PI_DOCK_ON_DEMAND / 错峰间隔用）。
+    pub fn spawn_env(dir: PathBuf, extra: &[(&str, &str)]) -> Daemon {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pi-dock"));
+        cmd.arg("--server").env("PI_DOCK_DIR", &dir)
             .env("PI_DOCK_PI", "/bin/true")
+            .env("PI_DOCK_STARTUP_DELAY_MS", "0")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        for (key, value) in extra {
+            cmd.env(key, value);
+        }
+        let child = cmd
+            // 恢复命令里的 pi 换成 /bin/true：测试不需要真起会话。
             .spawn()
             .expect("起 daemon");
         let sock = dir.join("pi-dock.sock");
