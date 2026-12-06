@@ -1,6 +1,6 @@
 [package]
 name = "pi-dock"
-version = "0.1.2+34"
+version = "0.1.2+35"
 edition = "2021"
 description = "Terminal dock for pi sessions: one daemon owns the PTYs, any number of terminals attach to the same live sessions"
 license = "MIT"

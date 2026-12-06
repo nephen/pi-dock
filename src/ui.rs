@@ -825,6 +825,13 @@ fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
     if view.renaming && lines.len() < limit {
         lines.push(side_line(&format!("改名: {}", view.rename_buf), Style::default(), text_w));
     }
+    // 底部固定一行「快捷键」入口。点击区（侧栏最后一行）一直都在，文字被我那次
+    // 排版改动顺手删掉了 —— 能点但看不见，等于没有。先补满空白再压上这一行，
+    // 保证它始终贴着侧栏底边。
+    while lines.len() < limit {
+        lines.push(side_line("", Style::default(), text_w));
+    }
+    lines.push(side_line("快捷键", Style::default().fg(muted), text_w));
     Paragraph::new(lines)
 }
 
@@ -1404,6 +1411,9 @@ mod tests {
         assert!(lines[7].contains("千岛"), "第二张卡该从第八行开始: {:?}", lines[7]);
         assert!(lines[9].contains("未启动"), "未启动的 tab 内存行要标出来: {:?}", lines[9]);
         assert!(!lines[8].contains("未启动"), "「未启动」不该重复出现在 activity 行: {:?}", lines[8]);
+        // 回归：侧栏底部那行「快捷键」入口在排版重构时被删掉了，点击区始终还在，
+        // 但没文字就没人知道能点 —— 必须贴底常驻。
+        assert_eq!(lines[13].replace('│', "").trim(), "快捷键", "侧栏最后一行该是快捷键入口: {:?}", lines[13]);
     }
 
     #[test]
