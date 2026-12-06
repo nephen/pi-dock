@@ -50,8 +50,10 @@ pub fn frame(screen: &vt100::Screen, cols: u16, rows: u16) -> (Vec<ScreenRow>, [
     let base = row_start.get(cy as usize).copied().unwrap_or(out.len());
     let cursor_row = base as u32 + (cx as usize / cols as usize) as u32;
     let cursor_col = cx % cols;
-    // 先去掉尾部空段再底部对齐：刚启动的 shell 内容在屏幕顶部、下面全是空行，
-    // 直接取“最后 rows 段”会裁出一片空白。
+    // 去掉尾部空段，然后分两种情况：内容超过一屏就取**最后** rows 段（贴底，
+    // 看到的是最新输出），不满一屏就**贴顶**、空行补在后面。
+    // 曾经无条件底部对齐（空行插到开头 + 光标加 extra），结果新开 shell 时 prompt
+    // 被顶到最后一行、上面二十几行全空——真终端刚开 shell 是贴顶的。
     let blank = |runs: &Vec<Paint>| runs.iter().all(|r| r.text.trim().is_empty());
     while out.last().map(blank).unwrap_or(false) {
         out.pop();
@@ -59,10 +61,9 @@ pub fn frame(screen: &vt100::Screen, cols: u16, rows: u16) -> (Vec<ScreenRow>, [
     let skip = out.len().saturating_sub(rows as usize);
     let mut lines: Vec<Vec<Paint>> = out[skip..].to_vec();
     while lines.len() < rows as usize {
-        lines.insert(0, Vec::new());
+        lines.push(Vec::new());
     }
-    let extra = (rows as usize).saturating_sub(out.len().min(rows as usize)) as u32;
-    let y = (cursor_row.saturating_sub(skip as u32) + extra).min(rows.saturating_sub(1) as u32) as u16;
+    let y = cursor_row.saturating_sub(skip as u32).min(rows.saturating_sub(1) as u32) as u16;
     (
         lines.into_iter().map(ScreenRow::Runs).collect(),
         [cursor_col, y],
@@ -160,4 +161,61 @@ mod tests {
         assert_eq!(runs[0].bg, Some(idx(1)));
         assert_ne!(runs[1].bg, runs[0].bg);
     }
+
+        fn feed(rows: u16, cols: u16, text: &str) -> vt100::Parser {
+            let mut p = vt100::Parser::new(rows, cols, 0);
+            p.process(text.as_bytes());
+            p
+        }
+
+        fn cell_text(rows: &[super::ScreenRow], i: usize) -> String {
+            match &rows[i] {
+                super::ScreenRow::Runs(runs) => runs.iter().map(|r| r.text.as_str()).collect::<String>(),
+                super::ScreenRow::Plain(t) => t.clone(),
+            }
+        }
+
+        #[test]
+        fn a_fresh_shell_prompt_sits_at_the_top_not_the_bottom() {
+            // 回归：frame() 以前把不足一屏的内容底部对齐，刚开的 shell prompt 落到最后一行、
+            // 上面二十几行空白；真终端里 shell 启动是贴顶的。
+            let p = feed(30, 100, "\r\x1b[J\x1b[01;32m\u{279c}  \x1b[36m~\x1b[00m \x1b[K");
+            let (lines, cursor, _, _) = frame(&p.screen(), 100, 30);
+            assert_eq!(lines.len(), 30);
+            assert!(cell_text(&lines, 0).contains('\u{279c}'), "prompt 该在第 0 行，实际 {lines:?}");
+            assert_eq!(cursor[1], 0, "光标该跟 prompt 一起在顶部，实际 {cursor:?}");
+            assert!(cell_text(&lines, 29).trim().is_empty(), "最后一行不该有东西");
+        }
+
+        #[test]
+        fn long_output_still_keeps_the_tail_of_the_screen() {
+            // 内容超过一屏时仍要贴底（看到最新输出），别把老内容留下。
+            let mut text = String::new();
+            for i in 0..60 {
+                text.push_str(&format!("line {i}\r\n"));
+            }
+            let p = feed(20, 40, &text);
+            let (lines, _, _, _) = frame(&p.screen(), 40, 20);
+            let joined: Vec<String> = (0..lines.len()).map(|i| cell_text(&lines, i)).collect();
+            let body = joined.join("\n");
+            assert!(body.contains("line 59"), "该看到最新一行，实际 {joined:?}");
+            assert!(!body.contains("line 0\n") && !body.ends_with("line 0"), "不该还留着最早那行");
+            assert_eq!(lines.len(), 20, "帧高必须凑满，客户端才不用自己补行");
+        }
+
+        #[test]
+        fn narrow_screen_wraps_instead_of_cutting() {
+            // 窄屏幕拿到的是重排后的内容，宽度不许超过自己。
+            let long = "x".repeat(120);
+            let p = feed(10, 120, &format!("{long}\r\n"));
+            let (lines, _, _, _) = frame(&p.screen(), 60, 10);
+            let wide: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .map(|(i, _)| (i, cell_text(&lines, i).chars().count()))
+                .filter(|(_, w)| *w > 60)
+                .map(|(i, _)| i)
+                .collect();
+            assert!(wide.is_empty(), "这些行超出目标宽度: {wide:?}");
+        }
 }
