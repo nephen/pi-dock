@@ -876,7 +876,9 @@ fn draw(f: &mut ratatui::Frame, view: &mut View) {
         f.render_widget(tab_menu(view.menu_hover, rect.width), rect);
     }
     if !view.status.is_empty() && view.status_at.is_some_and(|at| at.elapsed() < COPY_TOAST_SECS) {
-        render_copy_toast(f, copy_toast_rect(area, &view.status), &view.status, view.status_ok);
+        // 基准是 pane 内容区，不是整个终端：herdr 用的是 layout.pane_surface，
+        // 拿整屏宽算居中会被左侧侧栏挤偏。
+        render_copy_toast(f, copy_toast_rect(pane, &view.status), &view.status, view.status_ok);
     } else if view.mouse_passthrough {
         let rect = Rect::new(side, area.height.saturating_sub(1), area.width.saturating_sub(side), 1);
         f.render_widget(
@@ -1076,8 +1078,9 @@ fn slice_row(runs: &[Paint], from: u16, to: u16) -> String {
     out.trim_end().to_string()
 }
 
-/// 复制反馈的样式跟 herdr 对齐：底部居中、宽 = 文案长 + 4、高 3 行、绿色边框、
-/// `● 加粗文案`，持续 2 秒（herdr 的 copy_feedback_deadline）。
+/// 复制反馈跟 herdr 对齐：在 pane 内容区（`layout.pane_surface` 的等价物）里底部居中，
+/// 宽 = 文案显示宽度 + 4，高 3 行，绿色全边框，`● 加粗文案`，持续 2 秒
+/// （herdr 的 copy_feedback_deadline = now + 2s）。
 const COPY_TOAST_SECS: Duration = Duration::from_secs(2);
 
 fn copy_toast_rect(area: Rect, message: &str) -> Rect {
@@ -1419,6 +1422,16 @@ mod tests {
         assert_eq!(rect.bottom(), 30);
         // 英文短文案也按同样的 +4 规则。
         assert_eq!(copy_toast_rect(area, "copied").width, 10);
+    }
+
+    #[test]
+    fn copy_toast_centers_inside_the_pane_not_the_whole_screen() {
+        // 回归：之前拿整屏宽算居中，侧栏一开 toast 就明显偏左。
+        let pane = Rect::new(32, 0, 100 - 32, 30);
+        let rect = copy_toast_rect(pane, "已复制到剪贴板");
+        assert_eq!(rect.x, 32 + (68 - 18) / 2);
+        assert!(rect.x >= pane.x && rect.right() <= pane.right(), "toast 该整个落在 pane 里");
+        assert_eq!(rect.bottom(), 30);
     }
 
     #[test]
