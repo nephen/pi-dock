@@ -55,7 +55,7 @@ struct PtyTab {
     parser: vt100::Parser,
     watch: Watch,
     state: String,
-    /// 这个 tab 当前 PTY 的真实尺寸（由 controller 客户端决定）。
+    /// 这个 tab 当前 PTY 的真实尺寸（= 看它的屏幕里最大的那个）。
     cols: u16,
     rows: u16,
     /// 最后一次收到这个 tab 里 pi 上报的时刻。超过时效就重新启用 /proc 扫描。
@@ -77,6 +77,8 @@ struct Client {
     view: u64,
     /// 最后一次收到它输入的时刻 —— 谁在敲键盘，PTY 就跟谁的尺寸。
     last_active: Instant,
+    /// 这台屏幕的名字（--view），用来记住它上次在看哪个 tab。
+    name: String,
 }
 
 struct World {
@@ -86,9 +88,6 @@ struct World {
     order: Vec<u64>,
     clients: Vec<Client>,
     next_client: u64,
-    /// 每个 tab 的尺寸由谁决定（第一个 attach 到它的客户端）。非 controller 的 resize
-    /// 不改 PTY，只改自己视图 —— 这是止住多屏幕互相踩尺寸的关键。
-    controller: HashMap<u64, u64>,
     pane: (u16, u16),
     tx: Sender<Ev>,
     rx: Receiver<Ev>,
@@ -145,7 +144,6 @@ pub fn run_server_at(dir: &Path, start: Start) -> Result<(), String> {
         exit: false,
         keep_socket: false,
         next_client: 1,
-        controller: HashMap::new(),
     };
     match &start {
         Start::Fresh => {
@@ -273,7 +271,7 @@ impl World {
         // 对端 pid 用 SO_PEERCRED 拿，同用户外部进程伪不了。herdr 用 hook authority
         // 字符串，这里直接校进程树。
         let peer = peer_pid(&stream).unwrap_or(0);
-        // 每个连接一个稳定 id：视图、尺寸、controller 归属都挂在它上面。
+        // 每个连接一个稳定 id：视图和尺寸都挂在它上面。
         let cid = self.next_client;
         self.next_client += 1;
         let tx = self.tx.clone();
@@ -398,11 +396,12 @@ impl World {
     fn on_event(&mut self, ev: Ev) {
         match ev {
             Ev::Open(id, stream, msg) => {
-                let (cols, rows) = match &msg {
-                    ClientMsg::Attach { cols, rows } | ClientMsg::Resize { cols, rows } => (*cols, *rows),
-                    _ => self.pane,
+                let (cols, rows, name) = match &msg {
+                    ClientMsg::Attach { cols, rows, view } => (*cols, *rows, view.clone()),
+                    ClientMsg::Resize { cols, rows } => (*cols, *rows, String::new()),
+                    _ => (self.pane.0, self.pane.1, String::new()),
                 };
-                self.open_client(id, stream, cols, rows);
+                self.open_client(id, stream, cols, rows, name);
                 self.client_msg(id, msg);
             }
             Ev::Closed(id) => {
@@ -482,20 +481,50 @@ impl World {
         let _ = writeln!(file, "{stamp} {what}");
     }
 
-    /// 谁在敲键盘，PTY 就跟谁的尺寸（tmux / herdr 的 foreground 语义）。
+    /// 拖过窗口、换过全屏之后尺寸不会精确相等：按宽度找最接近的一条记忆（差 60 列以内）。
+fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Option<u64> {
+    let mut best: Option<(i64, u64)> = None;
+    for (key, tab) in views {
+        let Some(width) = key.split('x').next().and_then(|w| w.parse::<i64>().ok()) else { continue };
+        let diff = (width - cols as i64).abs();
+        if diff > 60 {
+            continue;
+        }
+        if best.is_none_or(|(bd, _)| diff < bd) {
+            best = Some((diff, *tab));
+        }
+    }
+    best.map(|(_, tab)| tab)
+}
+
+/// 谁在敲键盘，PTY 就跟谁的尺寸（tmux / herdr 的 foreground 语义）。
     /// 之前是“先到先得”：笔记本先连就把台式机锁在 80 列，右边全是空白。
-    fn note_activity(&mut self, from: u64, tab: u64) {
+    fn note_activity(&mut self, from: u64, _tab: u64) {
+        // 输入只更新活跃度，**不再改变 PTY 尺寸**。
+        // 上一轮“谁敲键盘跟谁的尺寸”实测会来回抖动：笔记本一动，220 列的
+        // 台式机立刻被压成 80 列。尺寸改由 max_size_of_viewers 统一决定。
         if let Some(client) = self.clients.iter_mut().find(|c| c.id == from) {
             client.last_active = Instant::now();
         }
-        if self.controller.get(&tab) == Some(&from) {
-            return;
+    }
+
+    /// 同一个 tab 被多台不同尺寸的屏幕看着时，取最大尺寸：大屏完整，小屏拿到重排
+    /// 后的内容。这是“一个 PTY 只有一个 winsize”下唯一稳定的选择 —— 稳定比
+    /// “跟着最后敲的人”重要，否则两边来回重排。
+    fn max_size_of_viewers(&self, tab: u64) -> Option<(u16, u16)> {
+        let mut best: Option<(u16, u16)> = None;
+        for client in self.clients.iter().filter(|c| c.view == tab) {
+            best = Some(match best {
+                Some((w, h)) => (w.max(client.cols), h.max(client.rows)),
+                None => (client.cols, client.rows),
+            });
         }
-        let size = self.clients.iter().find(|c| c.id == from).map(|c| (c.cols, c.rows));
-        let Some((cols, rows)) = size else { return };
-        self.log(&format!("tab {tab} controller 转交给正在输入的 client {from} ({cols}x{rows})"));
-        self.controller.insert(tab, from);
-        self.resize_tab(tab, cols, rows);
+        best
+    }
+
+    /// 第一个没有活跃观看者的 tab。
+    fn unclaimed_tab(&self) -> Option<u64> {
+        self.order.iter().find(|tab| !self.clients.iter().any(|c| c.view == **tab)).copied()
     }
 
     fn any_view_is(&self, id: u64) -> bool {
@@ -511,12 +540,32 @@ impl World {
     }
 
     /// 注册一个客户端。没有客户端时 layout.focused 是默认视图。
-    fn open_client(&mut self, id: u64, stream: UnixStream, cols: u16, rows: u16) {
+    fn open_client(&mut self, id: u64, stream: UnixStream, cols: u16, rows: u16, name: String) {
         let (cols, rows) = (cols.max(20), rows.max(6));
         self.pane = (cols, rows);
-        let view = self.layout.focused;
+        // 屏幕身份自动取终端尺寸：需要区分的正是"尺寸不同"的屏幕，而尺寸相同的两台
+        // 落到同一个 tab 也不会抢尺寸。--view 只作为可选覆盖。
+        let name = if name.is_empty() { format!("{cols}x{rows}") } else { name };
+        // 先看这台屏幕上次在看哪个 tab；没有记忆才用全局 focused。
+        // 否则两台屏幕一重开就叠在同一个 tab 上抢尺寸。
+        let remembered = self
+            .layout
+            .views
+            .get(&name)
+            .copied()
+            .or_else(|| Self::nearest_view(&self.layout.views, cols));
+        let view = match remembered {
+            Some(tab) if self.order.contains(&tab) => tab,
+            // 没有记忆时，尽量挑一个还没被别的屏幕占着的 tab：两台屏幕一上来就
+            // 各看各的，从根上避免抢同一个 PTY 的尺寸。
+            _ => self.unclaimed_tab().unwrap_or(self.layout.focused),
+        };
+        self.log(&format!("client {id} 屏幕 {name} 初始视图 tab {view}（记忆 {:?}）", remembered));
+        if remembered.is_none() {
+            self.layout.views.insert(name.clone(), view);
+        }
         self.log(&format!("client {id} open cols={cols} rows={rows} view={view}"));
-        self.clients.push(Client { id, stream, cols, rows, view, last_active: Instant::now() });
+        self.clients.push(Client { id, stream, cols, rows, view, last_active: Instant::now(), name });
         self.touch_geometry(id, view, cols, rows);
         // 新客户端必须立刻拿到一份 layout，否则 view.ready 一直 false，
         // 界面就卡在「连接中…」（重构后差点漏掉这条，是 handoff_live 拓出来的）。
@@ -524,24 +573,11 @@ impl World {
         self.dirty_screen = true;
     }
 
-    /// 一个 tab 的 PTY 尺寸只由它的 controller 决定。非 controller 的 resize 不改 PTY，
-    /// 只改自己视图（推送时按它的宽度重排）—— 这就是多屏幕不再互踩的那把锁。
-    fn touch_geometry(&mut self, from: u64, tab: u64, cols: u16, rows: u16) {
-        let alive = |id: u64| self.clients.iter().any(|c| c.id == id);
-        match self.controller.get(&tab).copied() {
-            None => {
-                self.log(&format!("tab {tab} controller -> client {from} ({cols}x{rows}) 新定"));
-                self.controller.insert(tab, from);
-                self.resize_tab(tab, cols, rows);
-            }
-            Some(owner) if owner == from => self.resize_tab(tab, cols, rows),
-            Some(owner) if !alive(owner) => {
-                self.log(&format!("tab {tab} controller 客户端 {owner} 已断开 -> 转交 {from} ({cols}x{rows})"));
-                self.controller.insert(tab, from);
-                self.resize_tab(tab, cols, rows);
-            }
-            Some(owner) => self.log(&format!("忽略 client {from} 对 tab {tab} 的 {cols}x{rows}（controller 是 {owner}）")),
-        }
+    /// 客户端尺寸变化后重算该 tab 的 PTY 尺寸（取所有观看者里最大的）。
+    fn touch_geometry(&mut self, from: u64, tab: u64, _cols: u16, _rows: u16) {
+        let _ = from;
+        let Some((cols, rows)) = self.max_size_of_viewers(tab) else { return };
+        self.resize_tab(tab, cols, rows);
     }
 
     fn resize_tab(&mut self, id: u64, cols: u16, rows: u16) {
@@ -559,8 +595,17 @@ impl World {
 
     fn set_view(&mut self, from: u64, tab: u64) {
         self.log(&format!("client {from} 视图 -> tab {tab}"));
-        if let Some(client) = self.clients.iter_mut().find(|c| c.id == from) {
-            client.view = tab;
+        let name = self
+            .clients
+            .iter_mut()
+            .find(|client| client.id == from)
+            .map(|client| {
+                client.view = tab;
+                client.name.clone()
+            })
+            .unwrap_or_default();
+        if !name.is_empty() {
+            self.layout.views.insert(name, tab);
         }
         // 切 tab 也算“在看这个 tab”，拿回尺寸话语权。
         self.note_activity(from, tab);
@@ -596,7 +641,7 @@ impl World {
     fn client_msg(&mut self, from: u64, msg: ClientMsg) {
         let view = self.view_of(from);
         match msg {
-            ClientMsg::Attach { cols, rows } | ClientMsg::Resize { cols, rows } => {
+            ClientMsg::Attach { cols, rows, .. } | ClientMsg::Resize { cols, rows } => {
                 self.resize_view(from, cols, rows);
             }
             ClientMsg::Input { data } => {
@@ -677,7 +722,6 @@ impl World {
         }
         self.order.retain(|x| *x != id);
         self.layout.tabs.retain(|t| t.id != id);
-        self.controller.remove(&id);
         for client in self.clients.iter_mut() {
             if client.view == id {
                 client.view = next;
@@ -981,7 +1025,7 @@ impl World {
             };
             let Some(tab) = self.tabs.get(&id) else { continue };
             let screen = tab.parser.screen();
-            // 按这个客户端的宽度重排：PTY 是 controller 的尺寸，窄屏幕不该被拉伸或裁切。
+            // 按这个客户端的宽度重排：PTY 是观看者里最大的尺寸，窄屏幕不该被拉伸或裁掉。
             let (lines, cursor, hide_cursor, mouse) = screen::frame(&screen, cols, rows);
             let msg = ServerMsg::Screen {
                 cursor,
@@ -1166,7 +1210,11 @@ mod tests {
     #[test]
     fn client_messages_still_parse() {
         match serde_json::from_str::<Inbound>("{\"op\":\"attach\",\"cols\":120,\"rows\":40}").unwrap() {
-            Inbound::Op(ClientMsg::Attach { cols, rows }) => assert_eq!((cols, rows), (120, 40)),
+            Inbound::Op(ClientMsg::Attach { cols, rows, view }) => {
+                assert_eq!((cols, rows), (120, 40));
+                // 旧 client 不发 view：必须能解析并落到空串（daemon 会当成 default）。
+                assert_eq!(view, "");
+            }
             _ => panic!("client 消息被当成 hook 上报"),
         }
     }

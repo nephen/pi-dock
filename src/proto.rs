@@ -31,7 +31,13 @@ pub struct Card {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClientMsg {
-    Attach { cols: u16, rows: u16 },
+    Attach {
+        cols: u16,
+        rows: u16,
+        /// 这台屏幕的名字（pi-dock --view desk）。空 = "default"。
+        #[serde(default)]
+        view: String,
+    },
     Input { data: String },
     Resize { cols: u16, rows: u16 },
     Focus { id: u64 },

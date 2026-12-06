@@ -81,7 +81,7 @@ impl View {
     }
 }
 
-pub fn run(mut sock: std::os::unix::net::UnixStream) -> Result<(), String> {
+pub fn run(mut sock: std::os::unix::net::UnixStream, screen: String) -> Result<(), String> {
     sock.set_nonblocking(true).map_err(|e| e.to_string())?;
     enable_raw_mode().map_err(|e| e.to_string())?;
     let mut stdout = std::io::stdout();
@@ -92,6 +92,9 @@ pub fn run(mut sock: std::os::unix::net::UnixStream) -> Result<(), String> {
     let backend = ratatui::backend::CrosstermBackend::new(stdout);
     let mut term = Terminal::new(backend).map_err(|e| e.to_string())?;
     let mut view = View::new();
+    // 先报这台屏幕的名字，daemon 用它记住"这台屏幕在看哪个 tab"；随后 resize 会修正尺寸。
+    let first = term.size().unwrap_or(ratatui::layout::Size { width: 80, height: 24 });
+    send(&mut sock, &ClientMsg::Attach { cols: first.width, rows: first.height, view: screen })?;
     let ready_at = std::time::Instant::now();
     while !view.ready && ready_at.elapsed() < Duration::from_millis(500) {
         read_sock(&mut sock, &mut view);

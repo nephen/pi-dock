@@ -1,4 +1,4 @@
-use pi_dock::{daemon, dock_dir, import_herdr, layout, ui, update};
+use pi_dock::{daemon, dock_dir, import_herdr, instance_dir, layout, ui, update};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,7 +14,33 @@ fn main() -> ExitCode {
 }
 
 fn dispatch() -> Result<(), String> {
-    let mut args = std::env::args().skip(1);
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    // --view <名字>：告诉 daemon 这是哪台屏幕，好让它重开后回到自己那个 tab。
+    let mut screen = String::new();
+    let mut i = 0;
+    while i + 1 < argv.len() {
+        if argv[i] == "--view" {
+            screen = argv.remove(i + 1);
+            argv.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    // --instance <名字>：起一套完全独立的 pi-dock（独立 daemon、layout、socket）。
+    // 本地一套、ssh 远程一套时，两边的尺寸/侧栏/焦点就不可能再互相影响。
+    let mut j = 0;
+    while j + 1 < argv.len() {
+        if argv[j] == "--instance" {
+            let name = argv.remove(j + 1);
+            argv.remove(j);
+            // 显式参数盖过 PI_DOCK_DIR：环境变量可能是从外层（daemon 环境、pane）
+            // 继承来的，不盖就会默默连到别人的 socket 上去。
+            std::env::set_var("PI_DOCK_DIR", instance_dir(&name));
+        } else {
+            j += 1;
+        }
+    }
+    let mut args = argv.into_iter();
     match args.next().as_deref() {
         Some("--server") => daemon::run_server(&dock_dir()),
         Some("stop") => stop(),
@@ -35,20 +61,20 @@ fn dispatch() -> Result<(), String> {
         Some("import-herdr") => import(args.any(|a| a == "--yes")),
         Some("-h") | Some("--help") => {
             println!(
-                "pi-dock\n  打开界面，没有 daemon 时拉起它\n  stop\n  clip-test [文本]  诊断剪贴板链路（写一次再读回比对）\n  install-hook    装 pi 扩展，让会话自己报路径（需重启 daemon）\n  update [--yes]        重新构建→换二进制→重启 daemon（有 tab 在跑会先拦一下）\n  update --handoff      同上但不打断：把 PTY 交给新 daemon\n  uninstall-hook\n  import-herdr --yes   停掉 Herdr，把 session.json 写成 layout\n\n界面里 Ctrl+b c 新建终端。在里面自己运行 pi，例如 pi --ssh 170-container:/data/jax"
+                "pi-dock\n  打开界面，没有 daemon 时拉起它\n  stop\n  clip-test [文本]  诊断剪贴板链路（写一次再读回比对）\n  --view <名字>   标记这是哪台屏幕，重开后回到它自己的 tab（多屏幕各看各的）\n  --instance <名> 起一套独立的 pi-dock（独立 daemon+layout+socket），本地和远程各一套互不干扰\n  install-hook    装 pi 扩展，让会话自己报路径（需重启 daemon）\n  update [--yes]        重新构建→换二进制→重启 daemon（有 tab 在跑会先拦一下）\n  update --handoff      同上但不打断：把 PTY 交给新 daemon\n  uninstall-hook\n  import-herdr --yes   停掉 Herdr，把 session.json 写成 layout\n\n界面里 Ctrl+b c 新建终端。在里面自己运行 pi，例如 pi --ssh 170-container:/data/jax"
             );
             Ok(())
         }
         Some(other) => Err(format!("未知参数 {other}")),
-        None => open_ui(),
+        None => open_ui(screen),
     }
 }
 
-fn open_ui() -> Result<(), String> {
+fn open_ui(screen: String) -> Result<(), String> {
     let dir = dock_dir();
     daemon::ensure_server(&dir)?;
     let sock = std::os::unix::net::UnixStream::connect(daemon::sock_path(&dir)).map_err(|e| e.to_string())?;
-    ui::run(sock)
+    ui::run(sock, screen)
 }
 
 fn stop() -> Result<(), String> {
@@ -104,6 +130,14 @@ mod tests {
         let only: Vec<String> = ["--handoff"].iter().map(|s| s.to_string()).collect();
         assert_eq!(flags(&only), (false, true));
         assert_eq!(flags(&[]), (false, false));
+    }
+
+    #[test]
+    fn each_instance_gets_its_own_directory() {
+        let desk = pi_dock::instance_dir("desk");
+        let remote = pi_dock::instance_dir("ssh");
+        assert!(desk.to_string_lossy().ends_with("/.config/pi-dock-desk"));
+        assert_ne!(desk, remote);
     }
 }
 

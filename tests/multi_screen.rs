@@ -23,9 +23,15 @@ struct Screen {
 
 impl Screen {
     fn open(dir: &std::path::Path, cols: u16, rows: u16) -> Screen {
+        Screen::open_named(dir, cols, rows, "")
+    }
+
+    /// 带屏幕名字（--view 的等价物）：daemon 会按名字恢复这台屏幕上次在看的 tab。
+    fn open_named(dir: &std::path::Path, cols: u16, rows: u16, name: &str) -> Screen {
         let mut stream = UnixStream::connect(dir.join("pi-dock.sock")).unwrap();
         stream.set_nonblocking(true).ok();
         let mut s = Screen { stream, buf: Vec::new(), cols, rows, frame: None, layout: None };
+        s.send(&format!(r#"{{"op":"attach","cols":{cols},"rows":{rows},"view":"{name}"}}"#));
         s.send(&format!(r#"{{"op":"resize","cols":{cols},"rows":{rows}}}"#));
         std::thread::sleep(Duration::from_millis(300));
         s.pump(1.0);
@@ -220,6 +226,33 @@ fn each_screen_can_follow_its_own_tab() {
 }
 
 #[test]
+fn each_screen_reopens_on_its_own_tab() {
+    // 回归：新客户端一律落到全局 focused，两台屏幕一重开就叠在同一个 tab 上抢尺寸
+    // （用户截图里 client 2 和 client 20 都是 view=10）。
+    let dir = dir_for("viewmemory");
+    std::fs::write(
+        dir.join("layout.json"),
+        r#"{"version":1,"next_id":3,"focused":1,"sidebar_visible":true,"sidebar_width":32,
+           "views":{"140x40":2,"60x20":1},
+           "tabs":[{"id":1,"cwd":"/root","session":null,"manual_name":null,"auto_title":"","args":[]},
+                   {"id":2,"cwd":"/root","session":null,"manual_name":null,"auto_title":"","args":[]}]}"#,
+    )
+    .unwrap();
+    let d = Daemon::spawn(dir);
+    std::thread::sleep(Duration::from_secs(4));
+    let mut desk = Screen::open_named(&d.dir, 140, 40, "");
+    let mut laptop = Screen::open_named(&d.dir, 60, 20, "");
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(desk.focused(), 2, "140 列的屏幕该回到它自己的 tab 2");
+    assert_eq!(laptop.focused(), 1, "60 列的屏幕该回到它自己的 tab 1");
+
+    // 拖过窗口、尺寸不再精确相等时，按最接近的宽度认人。
+    let mut dragged = Screen::open_named(&d.dir, 132, 40, "");
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(dragged.focused(), 2, "宽度 132 该认到 140x40 那条记忆");
+}
+
+#[test]
 fn the_screen_you_type_on_takes_over_the_pty() {
     // 回归：笔记本先连上成了 controller，台式机后连，敲键盘也被“先到先得”的锁忽略，
     // 结果右边 140 列全是空白。现在谁在敲键盘，PTY 就跟谁的尺寸。
@@ -230,16 +263,22 @@ fn the_screen_you_type_on_takes_over_the_pty() {
     laptop.input("stty size");
     std::thread::sleep(Duration::from_millis(900));
     let first = laptop.text();
-    assert!(first.contains("20 60"), "先连的笔记本该定下 PTY 尺寸：\n{first}");
+    assert!(first.contains("20 60"), "只有一台时 PTY 就是它的尺寸：\n{first}");
 
     let mut desk = Screen::open(&d.dir, 140, 40);
-    std::thread::sleep(Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(900));
     desk.input("stty size");
     std::thread::sleep(Duration::from_millis(1200));
     let after = desk.text();
-    assert!(after.contains("40 140"), "在台式机上敲键盘后 PTY 没跟过去：\n{after}");
+    assert!(after.contains("40 140"), "大屏接入后 PTY 该取最大值 40 140：\n{after}");
 
-    // 笔记本不能因此被裁：它收到的行宽必须 ≤ 自己的 60 列。
+    // 笔记本再敲也不许把 PTY 缩回去，否则两台来回重排。
+    laptop.input("stty size");
+    std::thread::sleep(Duration::from_millis(1200));
+    let again = desk.text();
+    assert!(again.contains("40 140"), "小屏敲键盘后 PTY 被缩小了（会来回抖动）：\n{again}");
+
+    // 笔记本拿到的是重排后的内容，行宽不超过自己的 60 列。
     let widths = laptop.widths();
     let too_wide: Vec<usize> = widths.iter().copied().filter(|w| *w > 60).collect();
     assert!(too_wide.is_empty(), "笔记本收到了超过自己宽度的行（没重排）: {too_wide:?}");

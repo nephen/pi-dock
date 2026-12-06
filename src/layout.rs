@@ -8,6 +8,10 @@ pub const DEFAULT_WIDTH: u16 = 32;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Layout {
     pub version: u32,
+    /// 每台屏幕上次在看哪个 tab：{ "desk": 10, "laptop": 3 }。
+    /// 没有它时新客户端会全部落到 focused，两台叠在同一个 tab 上抢尺寸。
+    #[serde(default)]
+    pub views: std::collections::HashMap<String, u64>,
     pub next_id: u64,
     pub focused: u64,
     pub sidebar_visible: bool,
@@ -41,6 +45,7 @@ impl Layout {
     pub fn fresh() -> Self {
         Self {
             version: 1,
+            views: std::collections::HashMap::new(),
             next_id: 1,
             focused: 0,
             sidebar_visible: true,
