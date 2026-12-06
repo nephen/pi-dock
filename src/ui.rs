@@ -30,8 +30,10 @@ struct View {
     prefix: bool,
     dragging: bool,
     selecting: Option<((u16, u16), (u16, u16), bool)>,
-    /// 选择模式：不靠 shift，避开 Windows Terminal 把 shift+拖动 占成自己原生选择的行为。
-    select_mode: bool,
+    /// 按下的位置。到底算点击还是拖动，要等松手才知道，所以按下时不先交给程序。
+    pending_click: Option<(u16, u16)>,
+    /// 鼠标全权交给 pane 里的程序（pi 自己拖选文本时用 prefix+m 切）。
+    mouse_passthrough: bool,
     selection: Option<(u16, u16, u16, u16)>,
     /// 复制结果的提示，几秒后自动消失。
     status: String,
@@ -62,7 +64,8 @@ impl View {
             prefix: false,
             dragging: false,
             selecting: None,
-            select_mode: false,
+            pending_click: None,
+            mouse_passthrough: false,
             selection: None,
             status: String::new(),
             status_at: None,
@@ -213,35 +216,31 @@ fn on_mouse(
                             }
                         }
                         MouseEventKind::Up(MouseButton::Left) if view.dragging => view.dragging = false,
+                        // 滚轮：程序开着鼠标上报就直接转交，pi 里翻页要用它。
                         kind if view.mouse
-                            && !view.select_mode
-                            && !m.modifiers.contains(KeyModifiers::SHIFT)
+                            && matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
                             && pane_pos(m.column, m.row, view).is_some() =>
                         {
                             if let Some((col, row)) = pane_pos(m.column, m.row, view) {
-                                view.selection = None;
-                                let report = match kind {
-                                    MouseEventKind::Down(MouseButton::Left) => {
-                                        Some(mouse_report(0, col, row, false))
-                                    }
-                                    MouseEventKind::Drag(MouseButton::Left) => {
-                                        Some(mouse_report(32, col, row, false))
-                                    }
-                                    MouseEventKind::Up(MouseButton::Left) => {
-                                        Some(mouse_report(0, col, row, true))
-                                    }
-                                    MouseEventKind::ScrollUp => Some(mouse_report(64, col, row, false)),
-                                    MouseEventKind::ScrollDown => Some(mouse_report(65, col, row, false)),
-                                    _ => None,
+                                let data = match kind {
+                                    MouseEventKind::ScrollUp => mouse_report(64, col, row, false),
+                                    _ => mouse_report(65, col, row, false),
                                 };
-                                if let Some(data) = report {
+                                send(sock, &ClientMsg::Input { data })?;
+                            }
+                        }
+                        // prefix+m 穿透模式：所有 pane 内事件原样交给程序。
+                        kind if view.mouse_passthrough && pane_pos(m.column, m.row, view).is_some() => {
+                            if let Some((col, row)) = pane_pos(m.column, m.row, view) {
+                                if let Some(data) = pane_mouse_report(kind, col, row) {
                                     send(sock, &ClientMsg::Input { data })?;
                                 }
                             }
                         }
-                        MouseEventKind::Down(MouseButton::Left)
-                            if (m.modifiers.contains(KeyModifiers::SHIFT) || view.select_mode) && m.column >= side =>
-                        {
+                        // 按下：先记下位置。是点击还是拖动，要等松手才知道，所以不先发给程序。
+                        MouseEventKind::Down(MouseButton::Left) if m.column >= side => {
+                            let click = pane_pos(m.column, m.row, view);
+                            view.pending_click = click;
                             view.selecting = Some(((m.column, m.row), (m.column, m.row), false));
                             view.selection = None;
                         }
@@ -250,16 +249,20 @@ fn on_mouse(
                                 let pos = (m.column, m.row);
                                 view.selecting = Some((anchor, pos, pos != anchor));
                                 view.selection = Some(norm(anchor, pos));
-                                }
+                            }
                         }
+                        // 松手：拖过就框选复制；没拖过就把这一次点击补发给程序。
                         MouseEventKind::Up(MouseButton::Left) if view.selecting.is_some() => {
-                            view.select_mode = false;
-                            if let Some((anchor, end, moved)) = view.selecting.take() {
+                            let taken = view.selecting.take();
+                            let click = view.pending_click.take();
+                            if let Some((anchor, end, moved)) = taken {
                                 if moved {
                                     let area = norm(anchor, end);
-                                    let shifted = shift_area(area, side);
-                                    report_copy(view, copy_text(&selected_text(&view.rows, shifted)));
+                                    report_copy(view, copy_text(&selected_text(&view.rows, shift_area(area, side))));
                                     view.selection = Some(area);
+                                } else if let Some((col, row)) = click {
+                                    send(sock, &ClientMsg::Input { data: mouse_report(0, col, row, false) })?;
+                                    send(sock, &ClientMsg::Input { data: mouse_report(0, col, row, true) })?;
                                 }
                             }
                         }
@@ -338,14 +341,6 @@ fn take_input(
             }
             continue;
         }
-        if view.select_mode && !mouse_prefix(pending) && !view.help {
-            let byte = pending.remove(0);
-            if byte == 0x1b {
-                view.select_mode = false;
-            }
-            pending.clear();
-            continue;
-        }
         if view.help && overlay_takes_key(pending, stall) {
             let byte = pending.remove(0);
             if byte == 0x1b || byte == b'\r' || byte == b'\n' {
@@ -381,7 +376,18 @@ fn take_input(
                     let sidebar = side > 0 && ev.column < side.saturating_sub(1);
                     let split = side > 0 && ev.column + 1 >= side.saturating_sub(1) && ev.column <= side;
                     let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
-                    if view.dragging || sidebar || split || shift || view.select_mode || !view.mouse {
+                    if view.dragging
+                        || sidebar
+                        || split
+                        || view.mouse_passthrough
+                        || !view.mouse
+                        || matches!(
+                            ev.kind,
+                            MouseEventKind::Down(MouseButton::Left)
+                                | MouseEventKind::Drag(MouseButton::Left)
+                                | MouseEventKind::Up(MouseButton::Left)
+                        )
+                    {
                         on_mouse(sock, term, view, ev)?;
                     } else if let Some((col, row)) = pane_pos(ev.column, ev.row, view) {
                         let button = match ev.kind {
@@ -525,8 +531,8 @@ fn prefix_action(view: &mut View, byte: u8) -> Option<Action> {
             view.rename_buf.clear();
             None
         }
-        b's' | b'v' => {
-            view.select_mode = true;
+        b'm' => {
+            view.mouse_passthrough = !view.mouse_passthrough;
             None
         }
         b'd' | b'q' => Some(Action::Quit),
@@ -866,17 +872,17 @@ fn draw(f: &mut ratatui::Frame, view: &mut View) {
         clear_cells(f.buffer_mut(), rect);
         f.render_widget(tab_menu(view.menu_hover, rect.width), rect);
     }
-    if view.select_mode {
-        let rect = Rect::new(side, area.height.saturating_sub(1), area.width.saturating_sub(side), 1);
-        f.render_widget(
-            Paragraph::new("选择模式：拖动鼠标框选，松手就复制；esc 退出")
-                .style(Style::default().fg(Color::Black).bg(Color::Rgb(137, 180, 250))),
-            rect,
-        );
-    } else if !view.status.is_empty() && view.status_at.is_some_and(|at| at.elapsed() < Duration::from_secs(4)) {
+    if !view.status.is_empty() && view.status_at.is_some_and(|at| at.elapsed() < Duration::from_secs(4)) {
         let rect = Rect::new(side, area.height.saturating_sub(1), area.width.saturating_sub(side), 1);
         f.render_widget(
             Paragraph::new(view.status.clone()).style(Style::default().fg(Color::Black).bg(Color::Rgb(137, 180, 250))),
+            rect,
+        );
+    } else if view.mouse_passthrough {
+        let rect = Rect::new(side, area.height.saturating_sub(1), area.width.saturating_sub(side), 1);
+        f.render_widget(
+            Paragraph::new("鼠标已交给程序：prefix+m 切回拖动框选")
+                .style(Style::default().fg(Color::Black).bg(Color::Rgb(137, 180, 250))),
             rect,
         );
     }
@@ -1018,6 +1024,18 @@ fn pane_pos(column: u16, row: u16, view: &View) -> Option<(u16, u16)> {
 
 fn norm(a: (u16, u16), b: (u16, u16)) -> (u16, u16, u16, u16) {
     if (a.1, a.0) <= (b.1, b.0) { (a.1, a.0, b.1, b.0) } else { (b.1, b.0, a.1, a.0) }
+}
+
+/// 把 pane 内的鼠标事件翻译成给程序的 SGR 上报。
+fn pane_mouse_report(kind: MouseEventKind, col: u16, row: u16) -> Option<String> {
+    match kind {
+        MouseEventKind::Down(MouseButton::Left) => Some(mouse_report(0, col, row, false)),
+        MouseEventKind::Drag(MouseButton::Left) => Some(mouse_report(32, col, row, false)),
+        MouseEventKind::Up(MouseButton::Left) => Some(mouse_report(0, col, row, true)),
+        MouseEventKind::ScrollUp => Some(mouse_report(64, col, row, false)),
+        MouseEventKind::ScrollDown => Some(mouse_report(65, col, row, false)),
+        _ => None,
+    }
 }
 
 fn mouse_report(button: u8, col: u16, row: u16, release: bool) -> String {
@@ -1171,7 +1189,7 @@ fn render_help(f: &mut ratatui::Frame, rect: Rect) {
 
 fn help_rect(cols: u16, rows: u16) -> Rect {
     let w = cols.min(76).max(40).min(cols);
-    let h = 20.min(rows);
+    let h = 22.min(rows);
     Rect::new(cols.saturating_sub(w) / 2, rows.saturating_sub(h) / 2, w, h)
 }
 
@@ -1222,8 +1240,9 @@ fn help_panel(width: u16, height: u16) -> Paragraph<'static> {
         row("prefix+?", "本页"),
         Line::from(Span::styled("", text)),
         Line::from(Span::styled(" Pi", group)),
-        row("shift+拖动", "框选并复制"),
-        row("prefix+s", "选择模式：不用按 shift，直接拖动框选"),
+        row("拖动", "框选并复制（不用按 shift）"),
+        row("单击", "交给里面的程序，不受影响"),
+        row("prefix+m", "鼠标全交给程序（pi 里要拖选时用）"),
     ];
     let inner_h = height.saturating_sub(2) as usize;
     while lines.len() + 1 < inner_h {
@@ -1282,7 +1301,8 @@ fn fit(s: &str, width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit, mouse_prefix, overlay_takes_key, render_help, View};
+    use super::{fit, mouse_prefix, overlay_takes_key, pane_mouse_report, render_help, View};
+    use crossterm::event::{MouseButton, MouseEventKind};
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
     use ratatui::style::{Color, Style};
@@ -1318,13 +1338,23 @@ mod tests {
     }
 
     #[test]
-    fn prefix_s_enters_select_mode_without_touching_the_pane() {
-        // Windows Terminal 会把 shift+拖动 占成自己的原生选择，所以必须有一条不靠 shift 的路。
+    fn prefix_m_toggles_passthrough_without_wiring_anything() {
         let mut view = View::new();
-        assert!(!view.select_mode);
-        assert!(super::prefix_action(&mut view, b's').is_none(), "进选择模式不该往 pane 发任何消息");
-        assert!(view.select_mode);
-        assert!(super::prefix_action(&mut view, b'v').is_none());
+        assert!(!view.mouse_passthrough);
+        assert!(super::prefix_action(&mut view, b'm').is_none(), "切穿透模式不该往 pane 发消息");
+        assert!(view.mouse_passthrough);
+        assert!(super::prefix_action(&mut view, b'm').is_none());
+        assert!(!view.mouse_passthrough);
+    }
+
+    #[test]
+    fn pane_mouse_reports_map_to_the_right_buttons() {
+        // 单击要能原样补发给程序：按下和松开的编码不能错，否则 pi 里的点击会失灵。
+        assert_eq!(pane_mouse_report(MouseEventKind::Down(MouseButton::Left), 3, 4).as_deref(), Some("\x1b[<0;4;5M"));
+        assert_eq!(pane_mouse_report(MouseEventKind::Up(MouseButton::Left), 3, 4).as_deref(), Some("\x1b[<0;4;5m"));
+        assert_eq!(pane_mouse_report(MouseEventKind::Drag(MouseButton::Left), 0, 0).as_deref(), Some("\x1b[<32;1;1M"));
+        assert_eq!(pane_mouse_report(MouseEventKind::ScrollDown, 0, 0).as_deref(), Some("\x1b[<65;1;1M"));
+        assert_eq!(pane_mouse_report(MouseEventKind::Moved, 0, 0), None);
     }
 
     #[test]
