@@ -39,7 +39,14 @@ pub enum ClientMsg {
         view: String,
     },
     Input { data: String },
-    Resize { cols: u16, rows: u16 },
+    /// 尺寸必须是**扣掉侧栏之后**的 pane 宽度；attach 里带的是终端全宽，
+    /// 两条都发就会让 PTY 在同一帧里先撑大再缩回（实测 105→79、252→226）。
+    Resize {
+        cols: u16,
+        rows: u16,
+        #[serde(default)]
+        view: String,
+    },
     Focus { id: u64 },
     New { args: String },
     Close,

@@ -398,7 +398,7 @@ impl World {
             Ev::Open(id, stream, msg) => {
                 let (cols, rows, name) = match &msg {
                     ClientMsg::Attach { cols, rows, view } => (*cols, *rows, view.clone()),
-                    ClientMsg::Resize { cols, rows } => (*cols, *rows, String::new()),
+                    ClientMsg::Resize { cols, rows, view } => (*cols, *rows, view.clone()),
                     _ => (self.pane.0, self.pane.1, String::new()),
                 };
                 self.open_client(id, stream, cols, rows, name);
@@ -659,7 +659,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
     fn client_msg(&mut self, from: u64, msg: ClientMsg) {
         let view = self.view_of(from);
         match msg {
-            ClientMsg::Attach { cols, rows, .. } | ClientMsg::Resize { cols, rows } => {
+            ClientMsg::Attach { cols, rows, .. } | ClientMsg::Resize { cols, rows, .. } => {
                 self.resize_view(from, cols, rows);
             }
             ClientMsg::Input { data } => {

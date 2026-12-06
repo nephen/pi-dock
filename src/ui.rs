@@ -92,9 +92,17 @@ pub fn run(mut sock: std::os::unix::net::UnixStream, screen: String) -> Result<(
     let backend = ratatui::backend::CrosstermBackend::new(stdout);
     let mut term = Terminal::new(backend).map_err(|e| e.to_string())?;
     let mut view = View::new();
-    // 先报这台屏幕的名字，daemon 用它记住"这台屏幕在看哪个 tab"；随后 resize 会修正尺寸。
-    let first = term.size().unwrap_or(ratatui::layout::Size { width: 80, height: 24 });
-    send(&mut sock, &ClientMsg::Attach { cols: first.width, rows: first.height, view: screen })?;
+    // 第一条消息就要用 pane 宽度（扣掉侧栏）并带上屏幕名。
+    // 之前先发 attach（终端全宽）再发 resize，PTY 会在同一帧里被撑大又缩回。
+    let screen_name = screen;
+    {
+        let size = term.size().unwrap_or(ratatui::layout::Size { width: 80, height: 24 });
+        send(&mut sock, &ClientMsg::Resize {
+            cols: pane_cols(size.width, view.sidebar_visible, view.sidebar_width),
+            rows: size.height,
+            view: screen_name.clone(),
+        })?;
+    }
     let ready_at = std::time::Instant::now();
     while !view.ready && ready_at.elapsed() < Duration::from_millis(500) {
         read_sock(&mut sock, &mut view);
@@ -125,7 +133,7 @@ pub fn run(mut sock: std::os::unix::net::UnixStream, screen: String) -> Result<(
         let now = term_size();
         if now != size && now.0 > 0 {
             size = now;
-            send(&mut sock, &ClientMsg::Resize { cols: pane_cols(size.0, view.sidebar_visible, view.sidebar_width), rows: size.1 })?;
+            send(&mut sock, &ClientMsg::Resize { cols: pane_cols(size.0, view.sidebar_visible, view.sidebar_width), rows: size.1, view: String::new() })?;
         }
         let mut buf = [0u8; 1024];
         let before = pending.len();
@@ -1634,6 +1642,7 @@ fn send_resize(
     send(sock, &ClientMsg::Resize {
         cols: pane_cols(size.width, view.sidebar_visible, view.sidebar_width),
         rows: size.height,
+        view: String::new(),
     })
 }
 
