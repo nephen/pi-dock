@@ -937,7 +937,7 @@ fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
             (false, activity) => format!("{}  {}", card.model, activity),
         };
         lines.push(side_line(&format!("  {mid}"), sub, text_w));
-        lines.push(side_line(&memory_line(card.memory_mb), sub, text_w));
+        lines.push(side_line(&memory_line(card.memory_mb, card.state != "未启动"), sub, text_w));
         lines.push(side_line(&format!("  {}", card.summary), sub, text_w));
         lines.push(side_line("", Style::default(), text_w));
     }
@@ -947,10 +947,16 @@ fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
     Paragraph::new(lines)
 }
 
-/// 内存单独一行：条形按 1.5G 满格（pi 进程常见区间），未启动留空位。
-fn memory_line(mb: u64) -> String {
-    if mb == 0 {
+/// 内存单独一行：条形按 1.5G 满格（pi 进程常见区间）。
+///
+/// 「未启动」只能由 state 判定：`memory_mb` 为 0 也可能只是旧 daemon 没传这个字段
+/// （daemon 没重启时十个 tab 会全被误标成未启动）。
+fn memory_line(mb: u64, started: bool) -> String {
+    if !started {
         return "  ◌ 未启动".to_string();
+    }
+    if mb == 0 {
+        return "  —".to_string();
     }
     let full = ((mb as f64 / 1536.0) * 8.0).clamp(0.0, 8.0).round() as usize;
     format!("  {}{}{}", "▓".repeat(full), "░".repeat(8 - full), memory_text(mb))
@@ -1531,9 +1537,11 @@ mod tests {
 
     #[test]
     fn memory_line_and_totals_format_stably() {
-        assert_eq!(memory_line(0), "  ◌ 未启动");
-        assert_eq!(memory_line(312).trim(), "▓▓░░░░░░ 312M");
-        assert_eq!(memory_line(1536).trim(), "▓▓▓▓▓▓▓▓ 1.5G");
+        assert_eq!(memory_line(0, false), "  ◌ 未启动");
+        // 旧 daemon 不传 memory_mb：显示 "—"，绝不能误标成未启动。
+        assert_eq!(memory_line(0, true), "  —");
+        assert_eq!(memory_line(312, true).trim(), "▓▓░░░░░░ 312M");
+        assert_eq!(memory_line(1536, true).trim(), "▓▓▓▓▓▓▓▓ 1.5G");
         assert_eq!(memory_text(999), " 999M");
         assert_eq!(memory_text(2048), " 2.0G");
         let mut view = View::new();

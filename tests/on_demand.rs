@@ -65,6 +65,38 @@ fn pane_spread(pid: u32) -> u64 {
     times.last().unwrap() - times[0]
 }
 
+/// 手工起的 daemon 必须 RAII 收尾：断言失败 panic 时也要停掉，
+/// 否则测试 daemon 会泄漏成常驻进程，还在 /tmp 留下没人听的 socket。
+struct StaggerGuard {
+    child: Option<std::process::Child>,
+    dir: std::path::PathBuf,
+}
+
+impl StaggerGuard {
+    fn pid(&self) -> u32 {
+        self.child.as_ref().map(|c| c.id()).unwrap_or(0)
+    }
+}
+
+impl Drop for StaggerGuard {
+    fn drop(&mut self) {
+        let sock = self.dir.join("pi-dock.sock");
+        if let Ok(mut c) = std::os::unix::net::UnixStream::connect(&sock) {
+            let _ = c.write_all(b"{\"op\":\"stop\"}\n");
+            let _ = c.flush();
+        }
+        if let Some(mut child) = self.child.take() {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 fn cards(d: &Daemon) -> Vec<serde_json::Value> {
     let mut c = d.connect();
     c.write_all(b"{\"op\":\"list\"}\n").unwrap();
@@ -127,16 +159,16 @@ fn on_demand_mode_is_behind_an_env_flag() {
 #[test]
 fn startup_is_staggered_so_twelve_pis_do_not_fire_at_once() {
     // 十几个 pi 同时 fork 再各自读几十 MB 会话文件，峰值会把机器顶死。
-    // 注意不能走 Daemon::spawn：socket 是全部 spawn 完才 bind 的，等得到 socket
-    // 就说明已经起完了，看不出错峰；而且"我什么时候观察到"会被 zsh 自身启动耗时糊掉，
-    // 所以这里比的是内核记录的进程启动时刻跨度。
+    // 不能走 Daemon::spawn：socket 是全部 spawn 完才 bind 的，等得到 socket 就说明
+    // 已经起完了；而"我什么时候观察到"会被 zsh 自身启动耗时糊掉，所以比的是
+    // 内核记录的进程启动时刻跨度。
     let dir = dir_for("restore-stagger");
     std::fs::write(
         dir.join("layout.json"),
         layout(&[("1", "idle"), ("2", "idle"), ("3", "idle"), ("4", "idle")], 1),
     )
     .unwrap();
-    let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_pi-dock"))
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_pi-dock"))
         .arg("--server")
         .env("PI_DOCK_DIR", &dir)
         .env("PI_DOCK_PI", "/bin/true")
@@ -146,7 +178,9 @@ fn startup_is_staggered_so_twelve_pis_do_not_fire_at_once() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let pid = daemon.id();
+    let mut guard = StaggerGuard { child: Some(child), dir: dir.clone() };
+    let pid = guard.pid();
+
     let sock = dir.join("pi-dock.sock");
     let deadline = Instant::now() + Duration::from_secs(20);
     while std::os::unix::net::UnixStream::connect(&sock).is_err() && Instant::now() < deadline {
@@ -155,14 +189,6 @@ fn startup_is_staggered_so_twelve_pis_do_not_fire_at_once() {
     assert_eq!(wait_panes(pid, 4, 10), 4, "错峰之后仍要全部拉起");
     let spread = pane_spread(pid);
     assert!(spread >= 900, "4 个 tab 的启动时刻只跨了 {spread}ms，错峰没生效");
-
-    // 收尾：让 daemon 自己退出，它 drop master 后 pane 的 shell 会跟着结束。
-    if let Ok(mut c) = std::os::unix::net::UnixStream::connect(&sock) {
-        let _ = c.write_all(b"{\"op\":\"stop\"}\n");
-        let _ = c.flush();
-    }
-    let _ = daemon.wait();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
