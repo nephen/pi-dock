@@ -32,6 +32,8 @@ struct View {
     selecting: Option<((u16, u16), (u16, u16), bool)>,
     /// 按下的位置。到底算点击还是拖动，要等松手才知道，所以按下时不先交给程序。
     pending_click: Option<(u16, u16)>,
+    /// 上一次"按下但没拖动"的位置和时间，用来认双击（crossterm 不给 click_count）。
+    last_click: Option<(u16, u16, std::time::Instant)>,
     /// 鼠标全权交给 pane 里的程序（pi 自己拖选文本时用 prefix+m 切）。
     mouse_passthrough: bool,
     /// 复制反馈是成功还是失败，决定 toast 的边框颜色。
@@ -66,6 +68,7 @@ impl View {
             dragging: false,
             selecting: None,
             pending_click: None,
+            last_click: None,
             mouse_passthrough: false,
             status_ok: true,
             selection: None,
@@ -270,9 +273,21 @@ fn on_mouse(
                                     let area = norm(anchor, end);
                                     report_copy(view, copy_text(&selected_text(&view.rows, shift_area(area, side))));
                                     view.selection = Some(area);
+                                    view.last_click = None;
                                 } else if let Some((col, row)) = click {
-                                    send(sock, &ClientMsg::Input { data: mouse_report(0, col, row, false) })?;
-                                    send(sock, &ClientMsg::Input { data: mouse_report(0, col, row, true) })?;
+                                    // 双击 = 选中光标下的整个词并复制，和拖动共用一条路径
+                                    // （高亮、toast、OSC 52/本地工具兜底全都一致）。
+                                    if is_double_click(view.last_click, col, row, std::time::Instant::now(), std::time::Duration::from_millis(400)) {
+                                        if let Some(area) = double_click_area(&view.rows, side, col, row) {
+                                            report_copy(view, copy_text(&selected_text(&view.rows, shift_area(area, side))));
+                                            view.selection = Some(area);
+                                        }
+                                        view.last_click = None;
+                                    } else {
+                                        view.last_click = Some((col, row, std::time::Instant::now()));
+                                        send(sock, &ClientMsg::Input { data: mouse_report(0, col, row, false) })?;
+                                        send(sock, &ClientMsg::Input { data: mouse_report(0, col, row, true) })?;
+                                    }
                                 }
                             }
                         }
@@ -295,6 +310,15 @@ fn on_mouse(
                                             let area = norm(anchor, end);
                                             report_copy(view, copy_text(&selected_text(&view.rows, shift_area(area, side))));
                                             view.selection = Some(area);
+                                            view.last_click = None;
+                                        } else if is_double_click(view.last_click, pos.0, pos.1, std::time::Instant::now(), std::time::Duration::from_millis(400)) {
+                                            if let Some(area) = double_click_area(&view.rows, side, pos.0, pos.1) {
+                                                report_copy(view, copy_text(&selected_text(&view.rows, shift_area(area, side))));
+                                                view.selection = Some(area);
+                                            }
+                                            view.last_click = None;
+                                        } else {
+                                            view.last_click = Some((pos.0, pos.1, std::time::Instant::now()));
                                         }
                                     }
                                 }
@@ -942,6 +966,53 @@ fn mark_selection(buf: &mut ratatui::buffer::Buffer, selection: Option<(u16, u16
     }
 }
 
+/// 双击选词的边界：空白和成对/结束标点断开，`_ - . / : @ #` 留着 ——
+/// 路径和 URL 被切开的话，双击复制就没意义了。按**显示宽度**走，中文占两格。
+pub fn word_range(line: &str, col: usize) -> Option<(usize, usize)> {
+    let mut cells: Vec<(usize, char, usize)> = Vec::new();
+    let mut x = 0usize;
+    for c in line.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(1).max(1);
+        cells.push((x, c, w));
+        x += w;
+    }
+    let idx = cells.iter().position(|&(sx, _, w)| col < sx + w)?;
+    if cells[idx].1.is_whitespace() {
+        return None;
+    }
+    let boundary = |c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>')
+    };
+    let mut a = idx;
+    while a > 0 && !boundary(cells[a - 1].1) {
+        a -= 1;
+    }
+    let mut b = idx;
+    while b + 1 < cells.len() && !boundary(cells[b + 1].1) {
+        b += 1;
+    }
+    Some((cells[a].0, cells[b].0 + cells[b].2))
+}
+
+/// 两次同位置的按下、间隔在 `gap` 内，就算双击。
+pub fn is_double_click(last: Option<(u16, u16, std::time::Instant)>, col: u16, row: u16, now: std::time::Instant, gap: std::time::Duration) -> bool {
+    match last {
+        Some((c, r, t)) if c == col && r == row => now.duration_since(t) <= gap,
+        _ => false,
+    }
+}
+
+/// 双击要复制的那块区域（pane 内坐标，闭区间）；点空白处返回 None。
+pub fn double_click_area(rows: &[Vec<Paint>], side: u16, col: u16, row: u16) -> Option<(u16, u16, u16, u16)> {
+    let runs = rows.get(row as usize)?;
+    let line = slice_row(runs, 0, u16::MAX);
+    let (a, b) = word_range(&line, (col as usize).saturating_sub(side as usize))?;
+    if b <= a {
+        return None;
+    }
+    Some((row, a as u16, row, (b - 1) as u16))
+}
+
 fn shift_area(area: (u16, u16, u16, u16), side: u16) -> (u16, u16, u16, u16) {
     let (r1, c1, r2, c2) = area;
     (r1, c1.saturating_sub(side), r2, c2.saturating_sub(side))
@@ -1313,8 +1384,9 @@ fn fit(s: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        copy_toast_rect, fit, memory_line, memory_text, mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast,
-        render_help, sidebar, system_line, totals_line, Card, View,
+        copy_toast_rect, double_click_area, fit, is_double_click, memory_line, memory_text,
+        mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast, render_help,
+        sidebar, system_line, totals_line, word_range, Card, Paint, View,
     };
     use ratatui::buffer::Buffer;
     use ratatui::widgets::Widget;
@@ -1323,6 +1395,54 @@ mod tests {
     use ratatui::layout::Rect;
     use ratatui::style::{Color, Style};
     use ratatui::Terminal;
+
+    fn paint_row(text: &str) -> Vec<Paint> {
+        let w = text.chars().map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(1).max(1) as u16).sum();
+        vec![Paint { text: text.into(), fg: None, bg: None, bold: false, reverse: false, width: w }]
+    }
+
+    #[test]
+    fn double_click_selects_the_whole_word() {
+        assert_eq!(word_range("cargo build --release", 8), Some((6, 11)), "该拿到 build");
+        assert_eq!(word_range("cargo build --release", 13), Some((12, 21)), "该拿到 --release");
+        assert_eq!(word_range("hello world", 4), Some((0, 5)));
+        assert_eq!(word_range("a  b", 1), None, "点在空白上不该选中东西");
+        // 路径和 URL 是最需要双击拿的东西，不能被 . / : ? = 切开。
+        let path = "/root/.config/pi-dock/layout.json";
+        assert_eq!(word_range(path, 3), Some((0, path.chars().count())));
+        let url = "see https://x.com/a?b=c for info";
+        assert_eq!(word_range(url, 10), Some((4, 23)));
+        // 括号算边界：双击函数调用里的参数名不该把括号带进剪贴板。
+        assert_eq!(word_range("open(file.txt)", 6), Some((5, 13)), "该拿到 file.txt，不带括号");
+    }
+
+    #[test]
+    fn double_click_counts_cjk_by_display_width() {
+        // 「会话」占 4 列：光标落在第 1、2、3 列都该拿到整个词，不是半个汉字。
+        assert_eq!(word_range("会话 1/2", 1), Some((0, 4)));
+        assert_eq!(word_range("会话 1/2", 3), Some((0, 4)));
+        assert_eq!(word_range("会话 1/2", 4), None, "空格是边界");
+        assert_eq!(word_range("会话 1/2", 5), Some((5, 8)));
+    }
+
+    #[test]
+    fn double_click_needs_the_same_cell_and_a_short_gap() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        assert!(is_double_click(Some((9, 3, t0)), 9, 3, t0 + Duration::from_millis(300), Duration::from_millis(400)));
+        assert!(!is_double_click(Some((9, 3, t0)), 9, 3, t0 + Duration::from_millis(600), Duration::from_millis(400)), "隔太久是两次独立点击");
+        assert!(!is_double_click(Some((9, 3, t0)), 10, 3, t0 + Duration::from_millis(100), Duration::from_millis(400)), "换了格子不算双击");
+        assert!(!is_double_click(None, 9, 3, t0, Duration::from_millis(400)));
+    }
+
+    #[test]
+    fn double_click_area_accounts_for_the_sidebar_offset() {
+        let rows = vec![paint_row("cargo build --release")];
+        assert_eq!(double_click_area(&rows, 0, 8, 0), Some((0, 6, 0, 10)), "闭区间，末列是字符起点");
+        assert_eq!(double_click_area(&rows, 20, 28, 0), Some((0, 6, 0, 10)), "侧栏偏移要减掉");
+        assert_eq!(double_click_area(&rows, 0, 5, 0), None, "点在空格上");
+        assert_eq!(double_click_area(&rows, 0, 8, 9), None, "行不存在");
+    }
 
     #[test]
     fn clips_with_ellipsis() {
