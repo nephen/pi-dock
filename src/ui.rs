@@ -1322,6 +1322,7 @@ fn help_panel(width: u16, height: u16) -> Paragraph<'static> {
         Line::from(Span::styled("", text)),
         Line::from(Span::styled(" Pi", group)),
         row("拖动", "框选并复制（不用按 shift）"),
+        row("双击", "选中整个词并复制"),
         row("单击", "交给里面的程序，不受影响"),
         row("prefix+m", "鼠标全交给程序（pi 里要拖选时用）"),
     ];
