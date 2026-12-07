@@ -278,7 +278,8 @@ fn on_mouse(
                                     // 双击 = 选中光标下的整个词并复制，和拖动共用一条路径
                                     // （高亮、toast、OSC 52/本地工具兜底全都一致）。
                                     if is_double_click(view.last_click, col, row, std::time::Instant::now(), std::time::Duration::from_millis(400)) {
-                                        if let Some(area) = double_click_area(&view.rows, side, col, row) {
+                                        // anchor 是屏幕坐标；click 是 pane 坐标，别混用。
+                                        if let Some(area) = double_click_area(&view.rows, side, anchor.0, anchor.1) {
                                             report_copy(view, copy_text(&selected_text(&view.rows, shift_area(area, side))));
                                             view.selection = Some(area);
                                         }
@@ -1002,15 +1003,18 @@ pub fn is_double_click(last: Option<(u16, u16, std::time::Instant)>, col: u16, r
     }
 }
 
-/// 双击要复制的那块区域（pane 内坐标，闭区间）；点空白处返回 None。
-pub fn double_click_area(rows: &[Vec<Paint>], side: u16, col: u16, row: u16) -> Option<(u16, u16, u16, u16)> {
+/// 双击要复制的那块区域，**用屏幕坐标**（闭区间），和拖动 `norm()` 的结果同系：
+/// 高亮直接拿它画，复制前才由调用方 `shift_area(area, side)` 转回 pane 坐标。
+/// 传进来的 `screen_col` 也必须是屏幕列（不是 pane_pos 那种已经减过侧栏的列）——
+/// 真机上就栽在这里：主分支传 pane 坐标进来又被减一次，高亮偏左两个侧栏宽。
+pub fn double_click_area(rows: &[Vec<Paint>], side: u16, screen_col: u16, row: u16) -> Option<(u16, u16, u16, u16)> {
     let runs = rows.get(row as usize)?;
     let line = slice_row(runs, 0, u16::MAX);
-    let (a, b) = word_range(&line, (col as usize).saturating_sub(side as usize))?;
+    let (a, b) = word_range(&line, (screen_col as usize).saturating_sub(side as usize))?;
     if b <= a {
         return None;
     }
-    Some((row, a as u16, row, (b - 1) as u16))
+    Some((row, a as u16 + side, row, (b - 1) as u16 + side))
 }
 
 fn shift_area(area: (u16, u16, u16, u16), side: u16) -> (u16, u16, u16, u16) {
@@ -1385,7 +1389,7 @@ fn fit(s: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        copy_toast_rect, double_click_area, fit, is_double_click, memory_line, memory_text,
+        copy_toast_rect, double_click_area, fit, is_double_click, memory_line, memory_text, shift_area, slice_row,
         mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast, render_help,
         sidebar, system_line, totals_line, word_range, Card, Paint, View,
     };
@@ -1427,6 +1431,19 @@ mod tests {
     }
 
     #[test]
+    fn double_click_shares_the_drag_selection_coordinate_system() {
+        // 契约测试：高亮用 view.selection（屏幕坐标），复制前才 shift_area 减侧栏。
+        // 双击必须同系，否则"双击的位置"和"高亮的位置"会错开一个侧栏宽度。
+        let rows = vec![paint_row("cargo build --release")];
+        let side = 20u16;
+        let area = double_click_area(&rows, side, side + 8, 0).expect("该选中 build");
+        assert_eq!(area, (0, 26, 0, 30), "返回屏幕坐标");
+        let pane = shift_area(area, side);
+        assert_eq!((pane.1, pane.3), (6, 10), "shift 回 pane 坐标后要正好盖住那个词");
+        assert_eq!(slice_row(&rows[0], pane.1, pane.3 + 1), "build");
+    }
+
+    #[test]
     fn double_click_needs_the_same_cell_and_a_short_gap() {
         use std::time::{Duration, Instant};
         let t0 = Instant::now();
@@ -1440,7 +1457,7 @@ mod tests {
     fn double_click_area_accounts_for_the_sidebar_offset() {
         let rows = vec![paint_row("cargo build --release")];
         assert_eq!(double_click_area(&rows, 0, 8, 0), Some((0, 6, 0, 10)), "闭区间，末列是字符起点");
-        assert_eq!(double_click_area(&rows, 20, 28, 0), Some((0, 6, 0, 10)), "侧栏偏移要减掉");
+        assert_eq!(double_click_area(&rows, 20, 28, 0), Some((0, 26, 0, 30)), "屏幕坐标：要加回侧栏");
         assert_eq!(double_click_area(&rows, 0, 5, 0), None, "点在空格上");
         assert_eq!(double_click_area(&rows, 0, 8, 9), None, "行不存在");
     }
