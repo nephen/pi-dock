@@ -1,9 +1,9 @@
 use base64::Engine;
 
 use crate::proto::{Card, ClientMsg, Paint, ScreenRow, ServerMsg};
-use crossterm::event::{self, KeyModifiers, MouseButton, MouseEventKind};
+use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
 use crossterm::execute;
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -82,7 +82,29 @@ impl View {
     }
 }
 
+/// client 有没有接管过终端（raw mode + 备用屏 + 鼠标上报）。
+static TOOK_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 关掉 raw mode、退出备用屏、关鼠标上报与括号粘贴。
+/// 出错 / panic 退出也必须跑一次：否则 shell 会继承这些模式——鼠标事件被当成命令执行
+/// （`zsh: command not found: 120`），屏幕还停在最后一帧。
+/// 幂等：只有接管过终端才真正写转义序列，`swap` 保证只跑一次。
+pub fn teardown() {
+    if !TOOK_OVER.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    disable_raw_mode().ok();
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b[?1003l\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l\x1b[?25h");
+    let _ = out.flush();
+}
+
 pub fn run(mut sock: std::os::unix::net::UnixStream, screen: String) -> Result<(), String> {
+    // daemon 被 `pi-dock stop` 掉时 send() 会 EPIPE 直接冒出去，走不到末尾的 teardown。
+    std::panic::set_hook(Box::new(|info| {
+        teardown();
+        eprintln!("pi-dock: panic: {info}");
+    }));
     sock.set_nonblocking(true).map_err(|e| e.to_string())?;
     enable_raw_mode().map_err(|e| e.to_string())?;
     let mut stdout = std::io::stdout();
@@ -92,6 +114,7 @@ pub fn run(mut sock: std::os::unix::net::UnixStream, screen: String) -> Result<(
     stdout.flush().map_err(|e| e.to_string())?;
     let backend = ratatui::backend::CrosstermBackend::new(stdout);
     let mut term = Terminal::new(backend).map_err(|e| e.to_string())?;
+    TOOK_OVER.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut view = View::new();
     // 第一条消息就要用 pane 宽度（扣掉侧栏）并带上屏幕名。
     // 之前先发 attach（终端全宽）再发 resize，PTY 会在同一帧里被撑大又缩回。
@@ -149,7 +172,9 @@ pub fn run(mut sock: std::os::unix::net::UnixStream, screen: String) -> Result<(
         std::thread::sleep(Duration::from_millis(15));
     }
     send(&mut sock, &ClientMsg::Detach).ok();
-    restore(term)
+    teardown();
+    let _ = term;
+    Ok(())
 }
 
 fn on_mouse(
@@ -1664,9 +1689,4 @@ fn send(sock: &mut std::os::unix::net::UnixStream, msg: &ClientMsg) -> Result<()
     result
 }
 
-fn restore(mut term: Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>) -> Result<(), String> {
-    disable_raw_mode().ok();
-    execute!(term.backend_mut(), LeaveAlternateScreen, event::DisableMouseCapture).ok();
-    term.show_cursor().ok();
-    Ok(())
-}
+

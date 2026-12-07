@@ -7,6 +7,7 @@ fn main() -> ExitCode {
     match dispatch() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            ui::teardown();
             eprintln!("pi-dock: {err}");
             ExitCode::from(1)
         }
