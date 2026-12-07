@@ -15,6 +15,8 @@ use std::time::Duration;
 
 struct View {
     cards: Vec<Card>,
+    /// daemon 那一头的连接断了（读到 EOF 或真报错）。主循环每拍都查。
+    daemon_gone: bool,
     sidebar_visible: bool,
     sidebar_width: u16,
     focused: u64,
@@ -52,6 +54,7 @@ impl View {
     fn new() -> Self {
         Self {
             cards: Vec::new(),
+            daemon_gone: false,
             sidebar_visible: true,
             sidebar_width: 32,
             focused: 0,
@@ -81,6 +84,11 @@ impl View {
         }
     }
 }
+
+/// daemon 没了的人话提示。以前这里直接冒 `Broken pipe (os error 32)`，
+/// 用户看不出是谁干的、下一步该做什么。
+const DAEMON_GONE: &str =
+    "daemon 已退出，pane 里的会话都跟着断了（多半是别的进程跑了 `pi-dock stop`，或 update 没走 --handoff）；直接再跑一次 `pi-dock` 重开。";
 
 /// client 有没有接管过终端（raw mode + 备用屏 + 鼠标上报）。
 static TOOK_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -150,6 +158,32 @@ pub fn run(mut sock: std::os::unix::net::UnixStream, screen: String) -> Result<(
     set_nonblocking(std::io::stdin().as_raw_fd());
     while !quit {
         read_sock(&mut sock, &mut view);
+        if view.daemon_gone {
+            view.daemon_gone = false;
+            match reopen() {
+                Some(new) => {
+                    sock = new;
+                    view.raw.clear();
+                    view.ready = false;
+                    let size = term.size().unwrap_or(ratatui::layout::Size { width: 80, height: 24 });
+                    send(&mut sock, &ClientMsg::Resize {
+                        cols: pane_cols(size.width, view.sidebar_visible, view.sidebar_width),
+                        rows: size.height,
+                        view: screen_name.clone(),
+                    })?;
+                }
+                None => {
+                    // 重连不上 = daemon 真没了。先在屏上画一句话让人看到，再干净退出。
+                    view.status = "daemon 已退出，会话中断".into();
+                    view.status_at = Some(std::time::Instant::now());
+                    term.draw(|f| draw(f, &mut view)).ok();
+                    let _ = term.backend_mut().flush();
+                    std::thread::sleep(Duration::from_millis(900));
+                    teardown();
+                    return Err(DAEMON_GONE.into());
+                }
+            }
+        }
         term.draw(|f| draw(f, &mut view)).ok();
         let motion = if view.menu.is_some() { "\x1b[?1003h" } else { "" };
         let _ = write!(term.backend_mut(), "\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h{motion}");
@@ -736,10 +770,25 @@ fn pane_cols(total: u16, visible: bool, width: u16) -> u16 {
     total.saturating_sub(side).max(1)
 }
 
+/// daemon 那头断了以后重连一次。`update --handoff` 期间新旧 daemon 交接，
+/// 旧连接必然断，但 pane 里的进程还活着——那种情况不能当事故报。
+fn reopen() -> Option<std::os::unix::net::UnixStream> {
+    let path = crate::daemon::sock_path(&crate::dock_dir());
+    for _ in 0..15 {
+        if let Ok(sock) = std::os::unix::net::UnixStream::connect(&path) {
+            if sock.set_nonblocking(true).is_ok() {
+                return Some(sock);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
 fn read_sock(sock: &mut std::os::unix::net::UnixStream, view: &mut View) {
     let mut tmp = [0u8; 65536];
     match sock.read(&mut tmp) {
-        Ok(0) => {}
+        Ok(0) => view.daemon_gone = true,
         Ok(n) => {
             view.raw.extend_from_slice(&tmp[..n]);
             while let Some(i) = view.raw.iter().position(|&b| b == b'\n') {
@@ -750,7 +799,7 @@ fn read_sock(sock: &mut std::os::unix::net::UnixStream, view: &mut View) {
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock || err.kind() == std::io::ErrorKind::TimedOut => {}
-        Err(_) => {}
+        Err(_) => view.daemon_gone = true,
     }
 }
 
@@ -1684,7 +1733,9 @@ fn send(sock: &mut std::os::unix::net::UnixStream, msg: &ClientMsg) -> Result<()
     line.push('\n');
     sock.set_nonblocking(false).map_err(|e| e.to_string())?;
     sock.set_write_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
-    let result = sock.write_all(line.as_bytes()).map_err(|e| e.to_string());
+    let result = sock
+        .write_all(line.as_bytes())
+        .map_err(|e| if e.kind() == std::io::ErrorKind::BrokenPipe { DAEMON_GONE.to_string() } else { e.to_string() });
     let _ = sock.set_nonblocking(true);
     result
 }
