@@ -1003,6 +1003,8 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                 let meta = self.layout.tabs.iter().find(|t| t.id == *id)?;
                 let Some(tab) = self.tabs.get(id) else {
                     // 未启动的 tab 也必须出现在侧栏，否则用户切不过去。
+                    // shortcut: bot 钉名只作用于已启动 tab（靠 jsonl 里的会话原始 cwd）；
+                    // 未启动的只能吃上次保存的 auto_title，bot 会话那本来就是「π - <bot名>」。
                     let name = meta
                         .manual_name
                         .clone()
@@ -1029,6 +1031,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                     .manual_name
                     .clone()
                     .filter(|s| !s.is_empty())
+                    .or_else(|| bot_name(&tab.summary.cwd))
                     .or_else(|| card_name(&meta.auto_title, &tab.summary.session_name, tab.last_report.is_some()))
                     .unwrap_or_else(|| id.to_string());
                 let summary = if tab.summary.last_user.is_empty() { "新会话".into() } else { tab.summary.last_user.clone() };
@@ -1174,7 +1177,7 @@ fn split_args(raw: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{card_name, hook_owns_session, is_descendant, merge_title, pane_id_to_tab, parent_of, peer_pid, seq_is_fresh, shell_arg, shell_quote, split_args};
+    use super::{bot_name, card_name, hook_owns_session, is_descendant, merge_title, pane_id_to_tab, parent_of, peer_pid, seq_is_fresh, shell_arg, shell_quote, split_args};
     use crate::proto::{ClientMsg, Inbound};
 
     #[test]
@@ -1228,6 +1231,16 @@ mod tests {
         assert_eq!(merge_title("", "⠸ 安装 pi-dock 替代 herdr").as_deref(), Some("安装 pi-dock 替代 herdr"));
         assert_eq!(merge_title("安装 pi-dock 替代 herdr", "⠼ 安装 pi-dock 替代 herdr"), None, "spinner 帧不该写盘");
         assert_eq!(merge_title("旧名", "⠹ 新名").as_deref(), Some("新名"));
+    }
+
+    #[test]
+    fn bot_session_pins_the_bot_name() {
+        assert_eq!(bot_name("/root/.pi/agent/bots/pi-dock-dev").as_deref(), Some("pi-dock-dev"));
+        assert_eq!(bot_name("/x/y/bots/n/").as_deref(), Some("n"), "尾斜杠不影响");
+        assert_eq!(bot_name("bots/n").as_deref(), Some("n"), "相对路径按同规则");
+        assert_eq!(bot_name("/root").as_deref(), None);
+        assert_eq!(bot_name("/root/.pi/agent/bots").as_deref(), None, "bots 目录本身不是 bot");
+        assert_eq!(bot_name("/root/proj/bots").as_deref(), None);
     }
 
     #[test]
@@ -1305,6 +1318,14 @@ fn card_name(auto_title: &str, session_name: &str, from_hook: bool) -> Option<St
     let title = osc::useful_title(auto_title);
     let named = osc::useful_title(session_name);
     if from_hook { named.or(title) } else { title.or(named) }
+}
+
+/// bot 会话的原始 cwd 是 ~/.pi/agent/bots/<name>（pi 把 bot 目录当工作目录）。卡片名
+/// 钉成 bot 名，主题名再晚也不挤掉它；pi-dock 里手动改名仍优先。
+/// shortcut: 只按「倒数第二段目录叫 bots」的约定识别，agent 目录若自定义到别处要连这里一起改。
+fn bot_name(cwd: &str) -> Option<String> {
+    let (parent, name) = cwd.trim_end_matches('/').rsplit_once('/')?;
+    (parent.rsplit_once('/').map_or(parent, |(_, last)| last) == "bots").then(|| name.to_string())
 }
 
 fn peer_pid(stream: &UnixStream) -> Option<u32> {
