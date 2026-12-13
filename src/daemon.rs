@@ -1025,13 +1025,15 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                         activity: "—".into(),
                         summary,
                         memory_mb: 0,
+                        bot: false,
                     });
                 };
+                let pinned = bot_name(&tab.summary.cwd);
                 let name = meta
                     .manual_name
                     .clone()
                     .filter(|s| !s.is_empty())
-                    .or_else(|| bot_name(&tab.summary.cwd))
+                    .or_else(|| pinned.clone())
                     .or_else(|| card_name(&meta.auto_title, &tab.summary.session_name, tab.last_report.is_some()))
                     .unwrap_or_else(|| id.to_string());
                 let summary = if tab.summary.last_user.is_empty() { "新会话".into() } else { tab.summary.last_user.clone() };
@@ -1043,6 +1045,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                     activity: jsonl::activity(tab.mtime, tab.state.contains("已退出"), now),
                     summary,
                     memory_mb: rss_of_tree(tab.pid) / 1024,
+                    bot: pinned.is_some(),
                 })
             })
             .collect()

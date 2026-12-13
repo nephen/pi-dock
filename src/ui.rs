@@ -735,8 +735,8 @@ mod card_tests {
     fn click_row_maps_to_card() {
         let mut view = View::new();
         view.cards = vec![
-            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0 },
-            Card { id: 5, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0 },
+            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false },
+            Card { id: 5, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false },
         ];
         // 头两行是系统状态，卡片从第 2 行开始，每张 5 行。
         assert_eq!(card_at(&view, 0), None);
@@ -909,7 +909,8 @@ fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
             Style::default().fg(Color::Gray)
         };
         let sub = if on { Style::default().fg(Color::Black).bg(Color::White) } else { Style::default().fg(muted) };
-        lines.push(side_line(&format!("{} {}", icon(&card.state), display_name(&card.name)), title, text_w));
+        let marker = if card.bot { "🤖 " } else { "" };
+        lines.push(side_line(&format!("{} {}{}", icon(&card.state), marker, display_name(&card.name)), title, text_w));
         let mid = match (card.model.is_empty(), card.activity.as_str()) {
             (true, "" | "—") => String::new(),
             (true, activity) => activity.to_string(),
@@ -1590,9 +1591,9 @@ mod tests {
     fn sidebar_renders_header_then_five_row_cards() {
         let mut view = View::new();
         view.cards = vec![
-            Card { id: 1, name: "重写 herdr".into(), state: "working".into(), model: "grok-4.7".into(), activity: "刚刚".into(), summary: "标签排版不好看".into(), memory_mb: 312 },
+            Card { id: 1, name: "重写 herdr".into(), state: "working".into(), model: "grok-4.7".into(), activity: "刚刚".into(), summary: "标签排版不好看".into(), memory_mb: 312, bot: false },
             // 未启动的 tab：daemon 给的 activity 是 "—"，"未启动"只出现在内存行一次。
-            Card { id: 2, name: "千岛".into(), state: "未启动".into(), model: String::new(), activity: "—".into(), summary: "上次说到第 2 句".into(), memory_mb: 0 },
+            Card { id: 2, name: "千岛".into(), state: "未启动".into(), model: String::new(), activity: "—".into(), summary: "上次说到第 2 句".into(), memory_mb: 0, bot: false },
         ];
         view.focused = 1;
         let area = Rect::new(0, 0, 32, 14);
@@ -1628,6 +1629,34 @@ mod tests {
         assert_eq!(lines[13].replace('│', "").trim(), "快捷键", "侧栏最后一行该是快捷键入口: {:?}", lines[13]);
     }
 
+    /// bot 卡片的名字行带 🤖 前缀，普通卡片不带；前缀占两格也不能顶穿侧栏宽度。
+    #[test]
+    fn bot_card_gets_a_marker_without_breaking_the_rail() {
+        let mut view = View::new();
+        view.cards = vec![
+            Card { id: 1, name: "pi-dock-dev".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: true },
+            Card { id: 2, name: "千岛".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false },
+        ];
+        view.focused = 1;
+        let area = Rect::new(0, 0, 24, 14);
+        let mut buf = Buffer::empty(area);
+        sidebar(&view, 24, 14).render(area, &mut buf);
+        let row = |r: u16| {
+            let mut s = String::new();
+            let mut col = 0u16;
+            while col < 24 {
+                let sym = buf[(col, r)].symbol();
+                col += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                s.push_str(sym);
+            }
+            s
+        };
+        let name0 = row(2);
+        assert!(name0.contains("🤖") && name0.contains("pi-dock-dev"), "bot 卡该有标记: {name0:?}");
+        assert_eq!(name0.matches('│').count(), 1, "右边框不能被顶出第二根: {name0:?}");
+        assert!(!row(7).contains('🤖'), "普通卡不该带标记");
+    }
+
     #[test]
     fn memory_line_and_totals_format_stably() {
         assert_eq!(memory_line(0, false), "  ◌ 未启动");
@@ -1639,8 +1668,8 @@ mod tests {
         assert_eq!(memory_text(2048), " 2.0G");
         let mut view = View::new();
         view.cards = vec![
-            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 300 },
-            Card { id: 2, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0 },
+            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 300, bot: false },
+            Card { id: 2, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false },
         ];
         assert_eq!(totals_line(&view), "  会话 1/2  300M");
         // 顶部系统状态在 Linux 上必须真读得到数，不能是空串。

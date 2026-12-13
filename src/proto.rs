@@ -21,6 +21,10 @@ pub struct Card {
     /// 这个 tab 的进程树 RSS（MB）。0 表示还没启动。显示格式由 client 决定。
     #[serde(default)]
     pub memory_mb: u64,
+    /// 会话是 bot（原始 cwd 在 ~/.pi/agent/bots/<name>）。侧栏名字行加 🤖 前缀，
+    /// 与显示名独立：手动改名后仍认得出是 bot。旧 daemon 不发此字段，默认 false。
+    #[serde(default)]
+    pub bot: bool,
     pub name: String,
     pub state: String,
     pub model: String,
