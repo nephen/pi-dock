@@ -114,7 +114,7 @@ function connectHook() {
   const down = () => {
     if (hook === sock) hook = null;
     sock.destroy();
-    // daemon 重启/交接后靠重连恢复；pending 不清（下次 settled 补报）。
+    // daemon 交接/重启后靠重连恢复；pending 在 hello 清空（重连即新周期，旧 seq 不再对账，ddc5ef3/C）。
     if (!reconnect) reconnect = setTimeout(() => { reconnect = null; connectHook(); }, 2000);
     reconnect?.unref?.();
   };
