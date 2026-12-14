@@ -94,6 +94,9 @@ function connectHook() {
   let buf = "";
   sock.on("connect", () => {
     hook = sock;
+    // 发现 C（pibot-dev 定案）：daemon 重启后 seq 从 1 重排，旧 pending 的 done 只会对不上账；
+    // 重连即新周期，清掉。
+    pending.clear();
     hookSend({ method: "pi_dock.hook_hello", params: { pane_id: paneId } });
   });
   sock.on("data", (d) => {

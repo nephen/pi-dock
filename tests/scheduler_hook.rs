@@ -134,6 +134,63 @@ fn hook_channel_delivers_fire_and_accounts_ack_done() {
 }
 
 #[test]
+fn hook_down_reports_hook_down_not_pty_noise() {
+    // 发现 B：曾注册、连接断开后 fire 该报 missed:hook-down，不往裸 shell 注 [dock-task]。
+    let d = daemon_with_shell("hookdown", &[]);
+    let mut hook = UnixStream::connect(d.dir.join("pi-dock.sock")).expect("hook 连");
+    hook.write_all(b"{\"method\":\"pi_dock.hook_hello\",\"params\":{\"pane_id\":\"tab-1\"}}\n").unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    drop(hook); // pane 里 pi 退了：连接断，zsh 还在
+    std::thread::sleep(Duration::from_millis(600));
+    add_task(&d, "ghostfire");
+    let end = Instant::now() + Duration::from_secs(12);
+    loop {
+        let list = rpc(&d, "{\"op\":\"task_list\"}");
+        let r = list["tasks"][0]["last_result"].as_str().unwrap_or("").to_string();
+        if r == "missed:hook-down" {
+            break;
+        }
+        assert!(!r.starts_with("fired:pty"), "曾注册的 tab 掉线不该降级 PTY: {r}");
+        assert!(Instant::now() < end, "该出 missed:hook-down，停在 {r}");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+#[test]
+fn stale_done_is_ignored() {
+    // 发现 C：daemon 重启后 seq 重排；对不上 pending 的陈旧 task_done 不得把新一轮错记成 done。
+    let d = daemon_with_shell("staledone", &[]);
+    let mut hook_sock = UnixStream::connect(d.dir.join("pi-dock.sock")).expect("hook 连");
+    hook_sock.write_all(b"{\"method\":\"pi_dock.hook_hello\",\"params\":{\"pane_id\":\"tab-1\"}}\n").unwrap();
+    let mut hook = BufReader::new(hook_sock.try_clone().unwrap());
+    add_task(&d, "对账测");
+    let fire = loop {
+        let v = next_line(&mut hook, Duration::from_secs(10)).expect("等 fire");
+        if v["method"] == "pi_dock.task_fire" {
+            break v;
+        }
+    };
+    let seq = fire["params"]["seq"].as_u64().unwrap();
+    // 先送一个对不上号的陈旧 done → 应被忽略
+    hook_sock.write_all("{\"method\":\"pi_dock.task_done\",\"params\":{\"pane_id\":\"tab-1\",\"task\":\"对账测\",\"seq\":99999}}\n".as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    let list = rpc(&d, "{\"op\":\"task_list\"}");
+    assert_ne!(list["tasks"][0]["last_result"], "done", "陈旧 done 不该落账");
+    // 再送真 seq → 正常 done
+    hook_sock.write_all(format!("{{\"method\":\"pi_dock.task_ack\",\"params\":{{\"pane_id\":\"tab-1\",\"task\":\"对账测\",\"seq\":{seq},\"state\":\"accepted\"}}}}\n").as_bytes()).unwrap();
+    hook_sock.write_all(format!("{{\"method\":\"pi_dock.task_done\",\"params\":{{\"pane_id\":\"tab-1\",\"task\":\"对账测\",\"seq\":{seq}}}}}\n").as_bytes()).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let list = rpc(&d, "{\"op\":\"task_list\"}");
+        if list["tasks"][0]["last_result"] == "done" {
+            break;
+        }
+        assert!(Instant::now() < end, "真 seq 的 done 该落账");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
 fn hook_silence_falls_back_to_pty() {
     // 超时调短：hook 收了 fire 但不回执 → 1s 后降级 PTY 并摘掉坏 hook。
     let d = daemon_with_shell("fallback", &[("PI_DOCK_HOOK_FIRE_TIMEOUT_MS", "1000")]);

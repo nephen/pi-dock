@@ -94,6 +94,8 @@ struct PendingFire {
     seq: u64,
     tab: u64,
     deadline: std::time::Instant,
+    /// hook 已 ack（accepted）：不再受"无回执→降级"的超时管，等 done 对账。
+    acked: bool,
 }
 
 struct World {
@@ -114,6 +116,10 @@ struct World {
     dirty_tasks: bool,
     /// (c) 主通道：pane 内 hook 扩展的长驻连接（tab → 可写副本）。
     hooks: HashMap<u64, UnixStream>,
+    /// 本次 daemon 生命周期内曾注册过 hook 的 tab：掉线后 fire 报 missed:hook-down，
+    /// 不再降级 PTY（发现 B，pibot-dev 定案：PTY 降级只服务"从来没有 hook 的 pane"）。
+    /// shortcut: 重启后集合清空，头几秒的 fire 可能误走 PTY；交接窗口内 pane 本就不该有 fire。
+    hook_seen: std::collections::HashSet<u64>,
     /// 已下发未回执的 fire：超时降级走 PTY（冻结稿：(a) 是降级通道）。
     pending: Vec<PendingFire>,
     fire_seq: u64,
@@ -171,6 +177,7 @@ pub fn run_server_at(dir: &Path, start: Start) -> Result<(), String> {
         tasks: Vec::new(),
         dirty_tasks: false,
         hooks: HashMap::new(),
+        hook_seen: std::collections::HashSet::new(),
         pending: Vec::new(),
         fire_seq: 0,
         fire_timeout: Duration::from_millis(
@@ -773,9 +780,16 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
     /// (c) 主通道（hook 长驻 + task_fire）在 P2 接入时只换这里的 fire 动作，排期/记账不动。
     fn tick_tasks(&mut self) {
         let now = tasks::now_ms();
+        // acked 条目等 done 对账；done 丢了就成僵尸——15min TTL 回收。
+        self.pending.retain(|p| !p.acked || p.deadline.elapsed() < Duration::from_secs(900));
         // 先处理超时未回执的 hook 下发：降级走 PTY（(c) 主、(a) 降，冻结稿六）。
         if !self.pending.is_empty() {
-            let expired: Vec<PendingFire> = self.pending.iter().filter(|p| p.deadline.elapsed() >= self.fire_timeout).cloned().collect();
+            let expired: Vec<PendingFire> = self
+                .pending
+                .iter()
+                .filter(|p| !p.acked && p.deadline.elapsed() >= self.fire_timeout)
+                .cloned()
+                .collect();
             for p in expired {
                 self.pending.retain(|x| !(x.task == p.task && x.seq == p.seq));
                 self.hooks.remove(&p.tab);
@@ -830,12 +844,17 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                     None => false,
                 };
                 if ok {
-                    self.pending.push(PendingFire { task: name.clone(), seq, tab: tab_id, deadline: std::time::Instant::now() });
+                    self.pending.push(PendingFire { task: name.clone(), seq, tab: tab_id, deadline: std::time::Instant::now(), acked: false });
                     ("fired:hook-pending".to_string(), false)
                 } else {
+                    // 写失败 = hook 断流：摘连接，按"曾注册掉线"处理（发现 B），不往裸 shell 注垃圾。
                     self.hooks.remove(&tab_id);
-                    (self.inject_pty(tab_id, &name), false)
+                    ("missed:hook-down".to_string(), false)
                 }
+            } else if self.hook_seen.contains(&tab_id) {
+                // 发现 B：曾注册、当前掉线（pi 退了 zsh 还活着之类）→ skip 本轮报 hook-down，
+                // 不往裸 shell 注垃圾；pane 里重开 pi 会自动重连接住下一轮。
+                ("missed:hook-down".to_string(), false)
             } else if queue || !self.busy_by_osc(tab_id) {
                 (self.inject_pty(tab_id, &name), false)
             } else {
@@ -896,13 +915,36 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
             "pi_dock.hook_hello" => {
                 if let Some(s) = stream {
                     self.hooks.insert(tab, s);
+                    self.hook_seen.insert(tab);
                     self.log(&format!("tab #{tab} hook 长驻连接就绪"));
                 }
             }
             "pi_dock.task_ack" | "pi_dock.task_done" => {
                 let (Some(name), Some(seq)) = (params.task.clone(), params.seq) else { return };
-                let skipped = method == "pi_dock.task_ack" && params.state.as_deref() == Some("skipped");
-                self.pending.retain(|p| !(p.task == name && p.seq == seq));
+                if method == "pi_dock.task_done" {
+                    // 发现 C：done 只认在飞 pending 的 (task,seq)；对不上就静默丢弃
+                    //（daemon 重启后的陈旧 done 不该把新一轮错记成 done）。
+                    let known = self.pending.iter().any(|p| p.task == name && p.seq == seq);
+                    if !known {
+                        self.log(&format!("忽略未知 task_done {name}|{seq}"));
+                        return;
+                    }
+                    self.pending.retain(|p| !(p.task == name && p.seq == seq));
+                    let Some(t) = self.tasks.iter_mut().find(|t| t.name == name) else { return };
+                    t.last_result = "done".into();
+                    self.dirty_tasks = true;
+                    self.dirty_layout = true;
+                    self.push_event("task.done", &name, tab, seq, "");
+                    self.log(&format!("task {name} seq {seq}: done (hook)"));
+                    return;
+                }
+                let skipped = params.state.as_deref() == Some("skipped");
+                if skipped {
+                    self.pending.retain(|p| !(p.task == name && p.seq == seq));
+                } else if let Some(p) = self.pending.iter_mut().find(|p| p.task == name && p.seq == seq) {
+                    // accepted：等 done，不再触发无回执降级；done 丢了也不会永挂（新 pending 同名同任务会被重发，旧条目靠 TTL 收）。
+                    p.acked = true;
+                }
                 let Some(t) = self.tasks.iter_mut().find(|t| t.name == name) else { return };
                 let result = if method == "pi_dock.task_done" {
                     "done".to_string()
