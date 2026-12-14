@@ -48,6 +48,19 @@ fn dispatch() -> Result<(), String> {
         Some("install-hook") => install_hook(),
         Some("uninstall-hook") => uninstall_hook(),
         Some("clip-test") => clip_test(args.next()),
+        Some("send") => {
+            let target = args.next().ok_or("用法: pi-dock send <tab-id|名字> <文本...>")?;
+            let text = args.collect::<Vec<_>>().join(" ");
+            if text.is_empty() {
+                return Err("文本为空".into());
+            }
+            update::send(&target, &text)
+        }
+        Some("task") => {
+            let sub = args.next().ok_or("用法: pi-dock task add|list|rm")?;
+            let rest: Vec<String> = args.collect();
+            update::task(&sub, &rest)
+        }
         Some("update") => {
             let rest: Vec<String> = args.collect();
             let (yes, handoff) = flags(&rest);
@@ -67,7 +80,7 @@ fn dispatch() -> Result<(), String> {
         }
         Some("-h") | Some("--help") => {
             println!(
-                "pi-dock\n  打开界面，没有 daemon 时拉起它\n  stop\n  clip-test [文本]  诊断剪贴板链路（写一次再读回比对）\n  --view <名字>   标记这是哪台屏幕，重开后回到它自己的 tab（多屏幕各看各的）\n  --instance <名> 起一套独立的 pi-dock（独立 daemon+layout+socket），本地和远程各一套互不干扰\n  install-hook    装 pi 扩展，让会话自己报路径（需重启 daemon）\n  update            从 GitHub Releases 下载产物→换二进制→重启 daemon（有 tab 在跑会先拦一下）\n  update --handoff      同上但不打断：把 PTY 交给新 daemon\n  update --source       改用本地源码 cargo build（没网、或你改过代码）\n  --version             打印版本号\n  uninstall-hook\n  import-herdr --yes   停掉 Herdr，把 session.json 写成 layout\n\n界面里 Ctrl+b c 新建终端。在里面自己运行 pi，例如 pi --ssh 170-container:/data/jax"
+                "pi-dock\n  打开界面，没有 daemon 时拉起它\n  stop\n  clip-test [文本]  诊断剪贴板链路（写一次再读回比对）\n  --view <名字>   标记这是哪台屏幕，重开后回到它自己的 tab（多屏幕各看各的）\n  --instance <名> 起一套独立的 pi-dock（独立 daemon+layout+socket），本地和远程各一套互不干扰\n  install-hook    装 pi 扩展，让会话自己报路径（需重启 daemon）\n  update            从 GitHub Releases 下载产物→换二进制→重启 daemon（有 tab 在跑会先拦一下）\n  update --handoff      同上但不打断：把 PTY 交给新 daemon\n  update --source       改用本地源码 cargo build（没网、或你改过代码）\n  --version             打印版本号\n  uninstall-hook\n  import-herdr --yes   停掉 Herdr，把 session.json 写成 layout\n  send <tab|名字> <文本>  往目标 pane 的 PTY 注入一行并回车（统一定时任务的手动 fire/调试口）\n  task add|list|rm      定期任务：add <tab> <名字> [--every 6h|--at 09:00] [--queue] <消息...>，到点注入 [dock-task 名字] 头，tasks.json 随 daemon 目录持久\n\n界面里 Ctrl+b c 新建终端。在里面自己运行 pi，例如 pi --ssh 170-container:/data/jax"
             );
             Ok(())
         }

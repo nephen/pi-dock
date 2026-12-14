@@ -8,6 +8,7 @@ pub mod osc;
 pub mod proto;
 pub mod pty;
 pub mod screen;
+pub mod tasks;
 pub mod ui;
 pub mod update;
 

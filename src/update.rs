@@ -151,6 +151,129 @@ pub fn cards(dir: &Path) -> Result<Vec<serde_json::Value>, String> {
     Ok(v.get("cards").and_then(|c| c.as_array()).cloned().unwrap_or_default())
 }
 
+/// 向 daemon 发一次性 op（inject/task_*）：连上→发一行→读一行 ack。不注册 client。
+fn one_shot(msg: &crate::proto::ClientMsg) -> Result<serde_json::Value, String> {
+    let dir = crate::dock_dir();
+    let mut sock = UnixStream::connect(dir.join("pi-dock.sock")).map_err(|e| format!("连不上 daemon: {e}"))?;
+    sock.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    let line = serde_json::to_string(msg).map_err(|e| e.to_string())?;
+    sock.write_all(format!("{line}\n").as_bytes()).map_err(|e| e.to_string())?;
+    let mut got = String::new();
+    BufReader::new(sock).read_line(&mut got).map_err(|e| format!("读 ack: {e}"))?;
+    serde_json::from_str(got.trim()).map_err(|e| format!("ack 解析失败: {e}；原文 {}", got.trim()))
+}
+
+/// 目标解析（冻结稿：协议零语义，bot 名能命中是因为侧栏已把 bot 卡钉成 bot 名）。
+/// 优先级：纯数字=id > 名字全等 > 名字唯一子串；歧义报错让人改敲 id。
+pub fn resolve_card(cards: &[serde_json::Value], target: &str) -> Result<u64, String> {
+    let target = target.trim();
+    if let Ok(id) = target.parse::<u64>() {
+        if cards.iter().any(|c| c.get("id").and_then(|v| v.as_u64()) == Some(id)) {
+            return Ok(id);
+        }
+        return Err(format!("没有 tab #{id}"));
+    }
+    let hit = name_of;
+    let ids = |list: Vec<&serde_json::Value>| -> Vec<u64> {
+        list.into_iter().filter_map(|c| c.get("id").and_then(|v| v.as_u64())).collect()
+    };
+    let exact: Vec<_> = cards.iter().filter(|c| hit(c) == Some(target)).collect();
+    if exact.len() == 1 {
+        return Ok(ids(exact)[0]);
+    }
+    if exact.len() > 1 {
+        return Err(format!("{target} 命中 {} 个同名 tab，用 id", exact.len()));
+    }
+    let sub: Vec<_> = cards.iter().filter(|c| hit(c).is_some_and(|n| n.contains(target))).collect();
+    match sub.len() {
+        1 => Ok(ids(sub)[0]),
+        0 => Err(format!("找不到会话 {target}")),
+        n => Err(format!("{target} 匹配到 {n} 个 tab（{}），用 id 吧", sub.iter().filter_map(|c| hit(c)).collect::<Vec<_>>().join("、"))),
+    }
+}
+
+/// 卡片名字段（闭包写不了这个生命期，普通函数可以）。
+fn name_of(c: &serde_json::Value) -> Option<&str> {
+    c.get("name").and_then(|n| n.as_str())
+}
+
+/// `pi-dock send <tab-id|名字> <文本...>`：原样写进目标 PTY 并以回车提交。
+pub fn send(target: &str, text: &str) -> Result<(), String> {
+    let cards = cards(&crate::dock_dir())?;
+    let tab = resolve_card(&cards, target)?;
+    let ack = one_shot(&crate::proto::ClientMsg::Inject { tab, text: format!("{text}\r") })?;
+    print_ack(&ack)
+}
+
+/// `pi-dock task add|list|rm`。add 的日程/文本校验在 tasks::new_task，daemon 会再校一遍。
+pub fn task(sub: &str, rest: &[String]) -> Result<(), String> {
+    match sub {
+        "add" => {
+            let (mut pos, mut every, mut at, mut queue) = (Vec::new(), None, None, false);
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--every" => { i += 1; let v = rest.get(i).ok_or("--every 缺参数")?; every = Some(crate::tasks::parse_duration(v).ok_or(format!("时长看不懂: {v}（认 90s/10m/6h/2d）"))?); }
+                    "--at" => { i += 1; at = Some(rest.get(i).ok_or("--at 缺参数")?.clone()); }
+                    "--queue" => queue = true,
+                    o => { pos.push(o.to_string()); i += 1; }
+                }
+            }
+            if pos.len() < 3 {
+                return Err("用法: pi-dock task add <tab> <名字> [--every 6h|--at 09:00] [--queue] <消息...>".into());
+            }
+            let cards = cards(&crate::dock_dir())?;
+            let tab = resolve_card(&cards, &pos[0])?;
+            let task = crate::tasks::new_task(&pos[1], tab, &pos[2..].join(" "), every, at.as_deref(), if queue { "queue" } else { "" }, crate::tasks::now_ms())?;
+            let ack = one_shot(&crate::proto::ClientMsg::TaskAdd { task })?;
+            if ack.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                let t = &ack["task"];
+                let sched = match (t["at"].as_str(), t["every_ms"].as_u64()) {
+                    (Some(a), _) => format!("每天 {a}"),
+                    (None, Some(e)) => format!("每 {}s", e / 1000),
+                    _ => "?".into(),
+                };
+                println!("已添加 {}：tab #{}，{sched}，下次 {}", t["name"], t["tab"], crate::tasks::fmt_local(t["next_ms"].as_u64().unwrap_or(0)));
+                Ok(())
+            } else {
+                Err(ack.get("error").and_then(|e| e.as_str()).unwrap_or("未知错误").to_string())
+            }
+        }
+        "list" => {
+            let ack = one_shot(&crate::proto::ClientMsg::TaskList)?;
+            let Some(list) = ack.get("tasks").and_then(|t| t.as_array()) else { return print_ack(&ack) };
+            if list.is_empty() {
+                println!("没有定时任务");
+                return Ok(());
+            }
+            for t in list {
+                let sched = match (t["at"].as_str(), t["every_ms"].as_u64()) {
+                    (Some(a), _) => format!("每天 {a}"),
+                    (None, Some(e)) => format!("每 {}s", e / 1000),
+                    _ => "?".into(),
+                };
+                let pause = if t["paused"].as_bool().unwrap_or(false) { " [暂停]" } else { "" };
+                println!("{}  tab #{}  {sched}  下次 {}  上次 {}{pause}", t["name"], t["tab"], crate::tasks::fmt_local(t["next_ms"].as_u64().unwrap_or(0)), t["last_result"].as_str().unwrap_or("未触发"));
+            }
+            Ok(())
+        }
+        "rm" => {
+            let name = rest.first().ok_or("用法: pi-dock task rm <名字>")?;
+            let ack = one_shot(&crate::proto::ClientMsg::TaskRm { name: name.clone() })?;
+            print_ack(&ack)
+        }
+        other => Err(format!("未知 task 子命令 {other}（add/list/rm）")),
+    }
+}
+
+fn print_ack(ack: &serde_json::Value) -> Result<(), String> {
+    if ack.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        Ok(())
+    } else {
+        Err(ack.get("error").and_then(|e| e.as_str()).unwrap_or("daemon 拒绝").to_string())
+    }
+}
+
 /// 正在跑的 tab——重启 daemon 会把它们的答案打断，必须先问用户。
 pub fn busy(cards: &[serde_json::Value]) -> Vec<String> {
     cards
@@ -344,5 +467,36 @@ fn wait_taken(dir: &Path, handoff_sock: &Path, expected: usize) -> Result<(), St
             return Err("交接超时：新 daemon 没接住（旧 daemon 应该已恢复服务）".into());
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// 寻址解析的契约：协议只认 id，名字/子串是 CLI 层的事。
+#[cfg(test)]
+mod cli_tests {
+    use super::resolve_card;
+    use serde_json::json;
+
+    fn cards() -> Vec<serde_json::Value> {
+        vec![
+            json!({"id": 1, "name": "pi-dock-dev"}),
+            json!({"id": 3, "name": "letter-mp-ops"}),
+            json!({"id": 8, "name": "独立站迁移方案"}),
+            json!({"id": 9, "name": "ops 日报"}),
+        ]
+    }
+
+    #[test]
+    fn resolve_targets_id_exact_and_unique_substring() {
+        let c = cards();
+        assert_eq!(resolve_card(&c, "3"), Ok(3));
+        assert_eq!(resolve_card(&c, " 3 "), Ok(3));
+        assert_eq!(resolve_card(&c, "pi-dock-dev"), Ok(1), "全等命中（bot 钉名后发 bot 名即命中）");
+        assert_eq!(resolve_card(&c, "独立站"), Ok(8), "唯一子串");
+        assert_eq!(resolve_card(&c, "7"), Err("没有 tab #7".into()));
+        let err = resolve_card(&c, "ops").unwrap_err();
+        assert!(err.contains("匹配到"), "歧义要明说: {err}");
+        assert!(resolve_card(&c, "nope").is_err());
+        let dup = vec![json!({"id": 2, "name": "x"}), json!({"id": 5, "name": "x"})];
+        assert!(resolve_card(&dup, "x").unwrap_err().contains("同名"));
     }
 }

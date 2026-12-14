@@ -3,6 +3,7 @@ use crate::jsonl::{self, Summary};
 use crate::layout::{self, Layout, ScreenConfig};
 use crate::osc::{self, Seen, StatusState, Watch};
 use crate::proto::{Card, ClientMsg, Inbound, ReportParams, ServerMsg};
+use crate::tasks::{self, Task};
 use crate::pty;
 use crate::screen;
 use std::collections::HashMap;
@@ -40,6 +41,8 @@ enum Ev {
     Open(u64, UnixStream, ClientMsg),
     Closed(u64),
     Reply(UnixStream),
+    /// send / task_* 这类一次性 op：不注册 client，处理完回一行 ack 就收线（同 List 的 once 写端）。
+    Once(UnixStream, ClientMsg),
     Handoff(UnixStream),
     HandoffDone(bool),
     Report(u64, ReportParams, u32),
@@ -95,6 +98,8 @@ struct World {
     rx: Receiver<Ev>,
     dirty_layout: bool,
     dirty_screen: bool,
+    tasks: Vec<Task>,
+    dirty_tasks: bool,
     exit: bool,
     /// 交接成功时主 socket 文件已经属于新 daemon，旧的退出不能删它。
     keep_socket: bool,
@@ -143,6 +148,8 @@ pub fn run_server_at(dir: &Path, start: Start) -> Result<(), String> {
         rx,
         dirty_layout: false,
         dirty_screen: false,
+        tasks: Vec::new(),
+        dirty_tasks: false,
         exit: false,
         keep_socket: false,
         next_client: 1,
@@ -220,6 +227,8 @@ pub fn run_server_at(dir: &Path, start: Start) -> Result<(), String> {
     }
 
     let sock_path = dir.join(SOCK_NAME);
+    // 任务不随交接传 fd，新 daemon 从目录里接着读：重启/升级后续跑就是这条保证。
+    world.tasks = tasks::load(dir);
     let _ = fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path).map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -238,12 +247,19 @@ pub fn run_server_at(dir: &Path, start: Start) -> Result<(), String> {
             world.on_event(ev);
         }
         world.scan();
+        world.tick_tasks();
         if world.exit {
             break;
         }
         if world.dirty_layout {
             world.persist();
             world.push_layout();
+        }
+        if world.dirty_tasks {
+            world.dirty_tasks = false;
+            if let Err(err) = tasks::save(dir, &world.tasks) {
+                world.log(&format!("tasks.json 保存失败: {err}"));
+            }
         }
         if world.dirty_screen {
             world.dirty_screen = false;
@@ -252,6 +268,7 @@ pub fn run_server_at(dir: &Path, start: Start) -> Result<(), String> {
         thread::sleep(Duration::from_millis(15));
     }
     world.persist();
+    let _ = tasks::save(dir, &world.tasks);
     if !world.keep_socket {
         let _ = fs::remove_file(&sock_path);
     }
@@ -299,6 +316,13 @@ impl World {
                             Ok(Inbound::Op(ClientMsg::List)) => {
                                 if let Some(w) = once.as_mut().and_then(|s| s.try_clone().ok()) {
                                     let _ = tx.send(Ev::Reply(w));
+                                }
+                            }
+                            // 一次性 op：走 once 回包，不能落进下面的通用分支把连接注册成 client
+                            // （否则外部 send 会收到屏幕推送，还占一个 view）。
+                            Ok(Inbound::Op(msg @ (ClientMsg::Inject { .. } | ClientMsg::TaskAdd { .. } | ClientMsg::TaskRm { .. } | ClientMsg::TaskList))) => {
+                                if let Some(w) = once.as_mut().and_then(|s| s.try_clone().ok()) {
+                                    let _ = tx.send(Ev::Once(w, msg));
                                 }
                             }
                             Ok(Inbound::Op(msg)) => {
@@ -413,6 +437,7 @@ impl World {
                 self.dirty_screen = true;
             }
             Ev::Msg(from, msg) => self.client_msg(from, msg),
+            Ev::Once(stream, msg) => self.one_shot(stream, msg),
             Ev::Reply(mut stream) => {
                 let msg = self.layout_msg();
                 let _ = writeln!(stream, "{}", serde_json::to_string(&msg).unwrap_or_default());
@@ -683,6 +708,128 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
         self.dirty_screen = true;
     }
 
+    /// 15ms 主循环里顺便到点触发：只碰 PTY 写端，不注册 client、不动布局。
+    /// (c) 主通道（hook 长驻 + task_fire）在 P2 接入时只换这里的 fire 动作，排期/记账不动。
+    fn tick_tasks(&mut self) {
+        let now = tasks::now_ms();
+        if self.tasks.iter().all(|t| t.paused || t.next_ms > now) {
+            return;
+        }
+        let mut log_lines: Vec<String> = Vec::new();
+        for i in 0..self.tasks.len() {
+            if self.tasks[i].paused || self.tasks[i].next_ms > now {
+                continue;
+            }
+            let (tab_id, name, line, queue) = {
+                let t = &self.tasks[i];
+                (t.tab, t.name.clone(), tasks::task_line(&t.name, &t.message), t.when_idle == "queue")
+            };
+            let result;
+            let pause;
+            match self.tabs.get_mut(&tab_id) {
+                None => {
+                    // 冻结稿：pane 死/不在，一律 missed，不塞 PTY 缓冲等复活。
+                    result = "missed:not-running".into();
+                    pause = true;
+                }
+                Some(tab) if tab.state.contains("已退出") => {
+                    result = "missed:pane-dead".into();
+                    pause = true;
+                }
+                Some(tab) => {
+                    let busy = tab.state.contains("working") || tab.state.contains("blocked");
+                    if busy && !queue {
+                        result = "skipped:busy".into();
+                        pause = false;
+                    } else {
+                        result = match tab.writer.write_all(line.as_bytes()) {
+                            Ok(()) => "fired".into(),
+                            Err(e) => format!("missed:write({e})"),
+                        };
+                        pause = false;
+                    }
+                }
+            }
+            let t = &mut self.tasks[i];
+            if result == "fired" {
+                t.last_fire_ms = Some(now);
+            }
+            if pause {
+                t.paused = true;
+            }
+            t.last_result.clone_from(&result);
+            tasks::reschedule(t, now);
+            self.dirty_tasks = true;
+            log_lines.push(format!("task {name} -> tab #{tab_id}: {result}"));
+        }
+        for l in log_lines {
+            self.log(&l);
+        }
+    }
+
+    /// 一次性 op（send / task_*）：回一行 ack 就收线，绝不注册 client。
+    fn one_shot(&mut self, mut stream: UnixStream, msg: ClientMsg) {
+        use serde_json::json;
+        let now = tasks::now_ms();
+        let ack = match msg {
+            ClientMsg::Inject { tab, text } => {
+                if text.chars().count() > tasks::MESSAGE_MAX * 4 {
+                    json!({"op": "ack", "ok": false, "error": "text 过长"})
+                } else if text.contains('\u{0}') {
+                    json!({"op": "ack", "ok": false, "error": "text 含 NUL"})
+                } else {
+                    match self.tabs.get_mut(&tab) {
+                        None => json!({"op": "ack", "ok": false, "error": format!("tab #{tab} 未在运行")}),
+                        Some(t) if t.state.contains("已退出") => {
+                            json!({"op": "ack", "ok": false, "error": format!("tab #{tab} 的 pane 已退出")})
+                        }
+                        Some(t) => match t.writer.write_all(text.as_bytes()) {
+                            Ok(()) => json!({"op": "ack", "ok": true, "injected": tab}),
+                            Err(e) => json!({"op": "ack", "ok": false, "error": format!("写入失败: {e}")}),
+                        },
+                    }
+                }
+            }
+            ClientMsg::TaskAdd { task } => match tasks::new_task(
+                &task.name,
+                task.tab,
+                &task.message,
+                task.every_ms,
+                task.at.as_deref(),
+                &task.when_idle,
+                now,
+            ) {
+                Err(e) => json!({"op": "ack", "ok": false, "error": e}),
+                Ok(mut t) => {
+                    // next_ms 以 daemon 自己算的为准：不信任发送方时钟。
+                    if self.tasks.iter().any(|x| x.name == t.name) {
+                        json!({"op": "ack", "ok": false, "error": format!("任务名 {} 已占用", t.name)})
+                    } else if !self.layout.tabs.iter().any(|x| x.id == t.tab) {
+                        json!({"op": "ack", "ok": false, "error": format!("tab #{} 不存在（先新建 tab）", t.tab)})
+                    } else {
+                        t.next_ms = now + (t.next_ms.saturating_sub(now)).max(1_000);
+                        self.dirty_tasks = true;
+                        let _ = tasks::save_tasks(&self.path, &self.tasks);
+                        self.tasks.push(t.clone());
+                        json!({"op": "ack", "ok": true, "task": t})
+                    }
+                }
+            },
+            ClientMsg::TaskRm { name } => match self.tasks.iter().position(|t| t.name == name) {
+                Some(i) => {
+                    self.tasks.remove(i);
+                    self.dirty_tasks = true;
+                    let _ = tasks::save_tasks(&self.path, &self.tasks);
+                    json!({"op": "ack", "ok": true, "removed": name})
+                }
+                None => json!({"op": "ack", "ok": false, "error": format!("没有任务 {name}")}),
+            },
+            ClientMsg::TaskList => json!({"op": "ack", "ok": true, "tasks": self.tasks}),
+            _ => json!({"op": "ack", "ok": false, "error": "不是一次性 op"}),
+        };
+        let _ = writeln!(stream, "{ack}");
+    }
+
     fn client_msg(&mut self, from: u64, msg: ClientMsg) {
         let view = self.view_of(from);
         match msg {
@@ -750,6 +897,8 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
             ClientMsg::HandoffStart => {}
             ClientMsg::Stop => self.exit = true,
             // 已在 attach 线程里用 Ev::Reply 回过；已注册的 client 再发就忽略。
+            // 已在 attach 线程里用 Ev::Once 回过；已注册的连接再发就忽略，不当普通消息劫持。
+            ClientMsg::Inject { .. } | ClientMsg::TaskAdd { .. } | ClientMsg::TaskRm { .. } | ClientMsg::TaskList => {}
             ClientMsg::List => {}
         }
     }

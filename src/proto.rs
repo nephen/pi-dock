@@ -62,6 +62,20 @@ pub enum ClientMsg {
     List,
     /// 开始交接：暂停所有读线程、开 handoff socket，等新 daemon 来领 fd。
     HandoffStart,
+    /// 一次性 op（同 List：不注册成 client，回一行 ack 就收线）。给 `pi-dock send` 用：
+    /// 往目标 tab 的 PTY 原样写 text（调用方负责结尾的 \r）。tab 寻址在 CLI 层解，
+    /// 协议只认 id（冻结稿：协议层零语义）。
+    Inject {
+        tab: u64,
+        text: String,
+    },
+    TaskAdd {
+        task: crate::tasks::Task,
+    },
+    TaskRm {
+        name: String,
+    },
+    TaskList,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
