@@ -75,8 +75,126 @@ function report(ctx, reason) {
   });
 }
 
+// ---- (c) 主通道：长驻连接接 task_fire ----
+let piRef = null;
+let hook = null;
+let busy = false;
+const pending = new Map(); // `${task}|${seq}` -> { task, seq }
+let reconnect = null;
+
+function hookSend(obj) {
+  try {
+    hook?.write(JSON.stringify(obj) + "\n");
+  } catch {}
+}
+
+function connectHook() {
+  if (hook || !enabled()) return;
+  const sock = net.createConnection(socketPath);
+  let buf = "";
+  sock.on("connect", () => {
+    hook = sock;
+    hookSend({ method: "pi_dock.hook_hello", params: { pane_id: paneId } });
+  });
+  sock.on("data", (d) => {
+    buf += d.toString("utf8");
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      if (msg.method === "pi_dock.task_fire") fireTask(msg.params || {});
+    }
+  });
+  const down = () => {
+    if (hook === sock) hook = null;
+    sock.destroy();
+    // daemon 重启/交接后靠重连恢复；pending 不清（下次 settled 补报）。
+    if (!reconnect) reconnect = setTimeout(() => { reconnect = null; connectHook(); }, 2000);
+    reconnect?.unref?.();
+  };
+  sock.on("error", down);
+  sock.on("close", down);
+  sock.unref?.();
+}
+
+function fireTask(p) {
+  const { task, seq: fireSeq, message, when_idle } = p;
+  if (!task || typeof fireSeq !== "number" || typeof message !== "string") return;
+  if (busy && when_idle !== "queue") {
+    hookSend({ method: "pi_dock.task_ack", params: { pane_id: paneId, task, seq: fireSeq, state: "skipped" } });
+    return;
+  }
+  // 先记 pending 再 ack：sendMessage 抛错时回撤，done 归属按 (task, seq) 对账。
+  pending.set(`${task}|${fireSeq}`, { task, seq: fireSeq });
+  try {
+    piRef.sendMessage(
+      { customType: "dock-task", content: message, display: true, details: { task, seq: fireSeq } },
+      { triggerTurn: true, deliverAs: "followUp" },
+    );
+  } catch {
+    pending.delete(`${task}|${fireSeq}`);
+    hookSend({ method: "pi_dock.task_ack", params: { pane_id: paneId, task, seq: fireSeq, state: "skipped" } });
+    return;
+  }
+  hookSend({ method: "pi_dock.task_ack", params: { pane_id: paneId, task, seq: fireSeq, state: "accepted" } });
+}
+
+// ---- 给其它扩展用的 SDK（import 本文件即可）----
+export function selfTabId() {
+  return paneId;
+}
+
+/// 短连接发一个 op、读一行 JSON。task_add 这类一次性 op 的 daemon 侧不注册 client，安全。
+function oneshot(request) {
+  return new Promise((resolve) => {
+    if (!enabled()) return resolve(null);
+    let out = "";
+    let settled = false;
+    const finish = (v) => { if (!settled) { settled = true; resolve(v); sock.destroy(); } };
+    const sock = net.createConnection(socketPath);
+    const timer = setTimeout(() => finish(null), 2000);
+    timer.unref?.();
+    sock.on("error", () => finish(null));
+    sock.on("connect", () => sock.write(JSON.stringify(request) + "\n"));
+    sock.on("data", (d) => {
+      out += d.toString("utf8");
+      const nl = out.indexOf("\n");
+      if (nl >= 0) {
+        let v = null;
+        try { v = JSON.parse(out.slice(0, nl)); } catch {}
+        finish(v);
+      }
+    });
+  });
+}
+
+export async function dockTaskAdd(spec) {
+  const task = {
+    name: spec.name,
+    tab: Number(String(spec.tab ?? "").replace(/^tab-/, "")) || spec.tab,
+    message: spec.message,
+    every_ms: spec.everyMs ?? null,
+    at: spec.at ?? null,
+    when_idle: spec.queue ? "queue" : "skip",
+    next_ms: 0,
+  };
+  return oneshot({ op: "task_add", task });
+}
+
+export async function dockTaskList() {
+  return oneshot({ op: "task_list" });
+}
+
+export function dockTaskDone(task, fireSeq) {
+  hookSend({ method: "pi_dock.task_done", params: { pane_id: paneId, task, seq: fireSeq } });
+}
+
 export default function (pi) {
   if (!enabled()) return;
+  piRef = pi;
 
   // 只有 TUI 模式有 pi-dock 能显示的 PTY；RPC/print 模式跳过。
   const gate = (name) => (event, ctx) => {
@@ -88,6 +206,20 @@ export default function (pi) {
   pi.on("agent_start", gate("agent_start"));
   pi.on("session_tree", gate("session_tree"));
   pi.on("session_compact", gate("session_compact"));
+
+  // ---- 统一定时任务 (c) 主通道 ----
+  // busy 窗口从 before_agent_start 起算（文档 336 行：run 启动含 compaction check 这段时间
+  // daemon-OSC 可能还显 idle），agent_settled 才是最终 idle。
+  pi.on("before_agent_start", () => { busy = true; });
+  pi.on("agent_settled", () => {
+    busy = false;
+    for (const { task, seq: fireSeq } of pending.values()) {
+      hookSend({ method: "pi_dock.task_done", params: { pane_id: paneId, task, seq: fireSeq } });
+    }
+    pending.clear();
+  });
+  connectHook();
+  pi.on("session_start", () => connectHook());
 }
 "##;
 
@@ -140,6 +272,10 @@ mod tests {
             assert!(SOURCE.contains(var), "hook 少了 {var}");
         }
         assert!(SOURCE.contains("pi_dock.report_session"));
+        // (c) 主通道协议面：长驻 hello、fire 接收、ack/done 回执、busy 起算点、SDK。
+        for token in ["pi_dock.hook_hello", "pi_dock.task_fire", "pi_dock.task_ack", "pi_dock.task_done", "before_agent_start", "agent_settled", "dock-task", "export function selfTabId", "export async function dockTaskAdd"] {
+            assert!(SOURCE.contains(token), "hook 少了 {token}");
+        }
     }
 
     #[test]

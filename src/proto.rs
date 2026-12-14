@@ -62,6 +62,11 @@ pub enum ClientMsg {
     List,
     /// 开始交接：暂停所有读线程、开 handoff socket，等新 daemon 来领 fd。
     HandoffStart,
+    /// 订阅任务事件（task.fired/skipped/done/missed）：连接不退，daemon 推 NDJSON。
+    /// tasks 空数组 = 订全部。给 `pi-dock watch` 和外部生产者用。
+    Events {
+        tasks: Vec<String>,
+    },
     /// 一次性 op（同 List：不注册成 client，回一行 ack 就收线）。给 `pi-dock send` 用：
     /// 往目标 tab 的 PTY 原样写 text（调用方负责结尾的 \r）。tab 寻址在 CLI 层解，
     /// 协议只认 id（冻结稿：协议层零语义）。
@@ -110,6 +115,12 @@ pub struct ReportParams {
     pub seq: Option<u64>,
     #[serde(default)]
     pub agent_session_path: Option<String>,
+    /// hook 的 task_ack / task_done 用：任务名（匹配键 (task, seq)，冻结稿八-2）。
+    #[serde(default)]
+    pub task: Option<String>,
+    /// task_ack 的状态："accepted" | "skipped"
+    #[serde(default)]
+    pub state: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +131,18 @@ pub enum ServerMsg {
         sidebar_visible: bool,
         sidebar_width: u16,
         focused: u64,
+        /// 侧栏第二行的任务摘要（"任务 2 · 下次 09:00"），无任务时空串。
+        #[serde(default)]
+        task_summary: String,
+    },
+    /// 任务事件推送（只给 Events 订阅连接）。op 固定 "event"，kind 在 event 字段。
+    Event {
+        event: String,
+        task: String,
+        tab: u64,
+        seq: u64,
+        #[serde(default)]
+        detail: String,
     },
     Screen {
         cursor: [u16; 2],

@@ -15,6 +15,8 @@ use std::time::Duration;
 
 struct View {
     cards: Vec<Card>,
+    /// 侧栏第二行末尾的任务摘要（"任务 2 · 下次 09:00"），无任务时空串。
+    task_summary: String,
     /// daemon 那一头的连接断了（读到 EOF 或真报错）。主循环每拍都查。
     daemon_gone: bool,
     sidebar_visible: bool,
@@ -54,6 +56,7 @@ impl View {
     fn new() -> Self {
         Self {
             cards: Vec::new(),
+            task_summary: String::new(),
             daemon_gone: false,
             sidebar_visible: true,
             sidebar_width: 32,
@@ -807,8 +810,11 @@ fn apply(view: &mut View, msg: ServerMsg) {
     match msg {
         // 交接回包只有 `pi-dock update --handoff` 的发起者会读，UI 忽略。
         ServerMsg::HandoffReady { .. } => {}
-        ServerMsg::Layout { cards, sidebar_visible, sidebar_width, focused } => {
+        // 任务事件只进 `pi-dock watch`，UI 不订，收到也忽略。
+        ServerMsg::Event { .. } => {}
+        ServerMsg::Layout { cards, sidebar_visible, sidebar_width, focused, task_summary } => {
             view.cards = cards;
+            view.task_summary = task_summary;
             view.sidebar_visible = sidebar_visible;
             view.sidebar_width = sidebar_width;
             view.focused = focused;
@@ -962,7 +968,13 @@ fn memory_text(mb: u64) -> String {
 fn totals_line(view: &View) -> String {
     let started = view.cards.iter().filter(|c| c.memory_mb > 0).count();
     let total: u64 = view.cards.iter().map(|c| c.memory_mb).sum();
-    format!("  会话 {started}/{}  {}", view.cards.len(), memory_text(total).trim())
+    let base = format!("  会话 {started}/{}  {}", view.cards.len(), memory_text(total).trim());
+    // 任务行挂在同一行尾巴：HEADER_ROWS 常量（点击映射共用）不能被新行改动。
+    if view.task_summary.is_empty() {
+        base
+    } else {
+        format!("{base}  {}", view.task_summary)
+    }
 }
 
 /// 顶部系统状态：已用/总内存 + 1 分钟负载。
@@ -1655,6 +1667,18 @@ mod tests {
         assert!(name0.contains("🤖") && name0.contains("pi-dock-dev"), "bot 卡该有标记: {name0:?}");
         assert_eq!(name0.matches('│').count(), 1, "右边框不能被顶出第二根: {name0:?}");
         assert!(!row(7).contains('🤖'), "普通卡不该带标记");
+    }
+
+    #[test]
+    fn totals_line_appends_task_summary_without_breaking_header() {
+        let mut view = View::new();
+        view.cards = vec![Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false }];
+        // 无任务：摘要空，第二行不含"任务"。
+        assert!(!totals_line(&view).contains("任务"));
+        view.task_summary = "任务 2 · 下次 09:00".into();
+        let line = totals_line(&view);
+        assert!(line.starts_with("  会话"), "会话计数还得打头: {line:?}");
+        assert!(line.contains("任务 2 · 下次 09:00"), "摘要拼在行尾: {line:?}");
     }
 
     #[test]

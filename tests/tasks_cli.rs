@@ -64,12 +64,12 @@ fn one_shot_ops_round_trip_and_task_fires_into_pane() {
     while Instant::now() < deadline {
         let list = rpc(&d, "{\"op\":\"task_list\"}");
         result = list["tasks"][0]["last_result"].as_str().unwrap_or("").to_string();
-        if result == "fired" {
+        if result.starts_with("fired") {
             break;
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    assert_eq!(result, "fired", "shell 空闲时到点该注入: {result}");
+    assert!(result.starts_with("fired"), "shell 空闲时到点该注入: {result}");
     let fired_at = rpc(&d, "{\"op\":\"task_list\"}")["tasks"][0]["last_fire_ms"].clone();
     assert!(fired_at.as_u64().is_some(), "fired 要记账 last_fire_ms");
 
@@ -99,16 +99,18 @@ fn one_shot_ops_round_trip_and_task_fires_into_pane() {
     ).unwrap();
     // PI_DOCK_ON_DEMAND=1 + last_state 非 working → tab 1 不启动，任务找不到 pane。
     let d2 = Daemon::spawn_env(d2dir, &[("PI_DOCK_ON_DEMAND", "1")]);
+    // lazy tab 语义（本轮修正）：tab 在布局里但 on-demand 未拉起 → 每轮 skipped:not-started 重试，
+    // 不该暂停；只有 tab 被删/pane 已退才 missed+暂停。
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut seen = Value::Null;
     while Instant::now() < deadline {
         seen = rpc(&d2, "{\"op\":\"task_list\"}");
-        if seen["tasks"][0]["paused"].as_bool() == Some(true) {
+        let r = seen["tasks"][0]["last_result"].as_str().unwrap_or("");
+        if r == "skipped:not-started" {
             break;
         }
         std::thread::sleep(Duration::from_millis(300));
     }
-    assert_eq!(seen["tasks"][0]["paused"], true, "pane 不在该 paused: {seen}");
-    let r = seen["tasks"][0]["last_result"].as_str().unwrap_or("");
-    assert!(r.starts_with("missed"), "该记 missed 不是 fired: {r}");
+    assert_eq!(seen["tasks"][0]["last_result"], "skipped:not-started", "lazy tab 该跳过而非误杀: {seen}");
+    assert_eq!(seen["tasks"][0]["paused"], false, "没启动不等于死，不该暂停");
 }

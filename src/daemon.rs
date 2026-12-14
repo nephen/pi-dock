@@ -36,6 +36,8 @@ const REPORT_TRUST: Duration = Duration::from_secs(600);
 
 enum Ev {
     Msg(u64, ClientMsg),
+    /// hook 长驻消息：hello 带可写副本，ack/done 不带。
+    HookMsg(u64, String, crate::proto::ReportParams, Option<UnixStream>),
     /// 某个连接的第一条 op：把写端一并交给 World，这时才注册成 client。
     /// hook 连接只发 method，不会走到这里，所以不会被当成客户端收到屏幕推送。
     Open(u64, UnixStream, ClientMsg),
@@ -43,6 +45,8 @@ enum Ev {
     Reply(UnixStream),
     /// send / task_* 这类一次性 op：不注册 client，处理完回一行 ack 就收线（同 List 的 once 写端）。
     Once(UnixStream, ClientMsg),
+    /// 长驻订阅：推 task 事件，连接不关。
+    Subscribe(u64, UnixStream, Vec<String>),
     Handoff(UnixStream),
     HandoffDone(bool),
     Report(u64, ReportParams, u32),
@@ -84,6 +88,14 @@ struct Client {
     name: String,
 }
 
+#[derive(Clone)]
+struct PendingFire {
+    task: String,
+    seq: u64,
+    tab: u64,
+    deadline: std::time::Instant,
+}
+
 struct World {
     layout: Layout,
     path: PathBuf,
@@ -100,6 +112,14 @@ struct World {
     dirty_screen: bool,
     tasks: Vec<Task>,
     dirty_tasks: bool,
+    /// (c) 主通道：pane 内 hook 扩展的长驻连接（tab → 可写副本）。
+    hooks: HashMap<u64, UnixStream>,
+    /// 已下发未回执的 fire：超时降级走 PTY（冻结稿：(a) 是降级通道）。
+    pending: Vec<PendingFire>,
+    fire_seq: u64,
+    fire_timeout: Duration,
+    /// {"op":"events"} 订阅者：(连接 id, 写端, 任务名过滤，空=全部)。
+    event_clients: Vec<(u64, UnixStream, Vec<String>)>,
     exit: bool,
     /// 交接成功时主 socket 文件已经属于新 daemon，旧的退出不能删它。
     keep_socket: bool,
@@ -150,6 +170,13 @@ pub fn run_server_at(dir: &Path, start: Start) -> Result<(), String> {
         dirty_screen: false,
         tasks: Vec::new(),
         dirty_tasks: false,
+        hooks: HashMap::new(),
+        pending: Vec::new(),
+        fire_seq: 0,
+        fire_timeout: Duration::from_millis(
+            std::env::var("PI_DOCK_HOOK_FIRE_TIMEOUT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(15_000),
+        ),
+        event_clients: Vec::new(),
         exit: false,
         keep_socket: false,
         next_client: 1,
@@ -320,6 +347,11 @@ impl World {
                             }
                             // 一次性 op：走 once 回包，不能落进下面的通用分支把连接注册成 client
                             // （否则外部 send 会收到屏幕推送，还占一个 view）。
+                            Ok(Inbound::Op(ClientMsg::Events { tasks })) => {
+                                if let Some(w) = once.as_mut().and_then(|s| s.try_clone().ok()) {
+                                    let _ = tx.send(Ev::Subscribe(cid, w, tasks));
+                                }
+                            }
                             Ok(Inbound::Op(msg @ (ClientMsg::Inject { .. } | ClientMsg::TaskAdd { .. } | ClientMsg::TaskRm { .. } | ClientMsg::TaskList))) => {
                                 if let Some(w) = once.as_mut().and_then(|s| s.try_clone().ok()) {
                                     let _ = tx.send(Ev::Once(w, msg));
@@ -345,6 +377,26 @@ impl World {
                                 };
                                 if tx.send(Ev::Report(id, report.params, peer)).is_err() {
                                     break;
+                                }
+                            }
+                            // hook 长驻通道：hello 带写端注册；ack/done 只按 (task, seq) 对账。
+                            // shortcut: 同用户 socket 边界，hello 不做进程树校验（和 P1 op 同级）；要硬隔离上 token 字段。
+                            Ok(Inbound::Report(report))
+                                if matches!(report.method.as_str(), "pi_dock.hook_hello" | "pi_dock.task_ack" | "pi_dock.task_done") =>
+                            {
+                                let stream = if report.method == "pi_dock.hook_hello" {
+                                    once.as_mut().and_then(|s| s.try_clone().ok())
+                                } else {
+                                    None
+                                };
+                                let (method, params) = (report.method.clone(), report.params);
+                                match pane_id_to_tab(&params.pane_id) {
+                                    Some(id) => {
+                                        if tx.send(Ev::HookMsg(id, method, params, stream)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    None => continue,
                                 }
                             }
                             _ => {}
@@ -433,11 +485,20 @@ impl World {
             }
             Ev::Closed(id) => {
                 self.clients.retain(|c| c.id != id);
+                self.event_clients.retain(|(cid, _, _)| *cid != id);
                 self.dirty_layout = true;
                 self.dirty_screen = true;
             }
             Ev::Msg(from, msg) => self.client_msg(from, msg),
             Ev::Once(stream, msg) => self.one_shot(stream, msg),
+            Ev::Subscribe(cid, stream, tasks) => {
+                if let Ok(dup) = stream.try_clone() {
+                    self.event_clients.push((cid, dup, tasks));
+                }
+                let mut stream = stream;
+                let _ = writeln!(stream, "{{\"op\":\"ack\",\"ok\":true}}");
+            }
+            Ev::HookMsg(tab, method, params, stream) => self.hook_msg(tab, &method, params, stream),
             Ev::Reply(mut stream) => {
                 let msg = self.layout_msg();
                 let _ = writeln!(stream, "{}", serde_json::to_string(&msg).unwrap_or_default());
@@ -712,6 +773,26 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
     /// (c) 主通道（hook 长驻 + task_fire）在 P2 接入时只换这里的 fire 动作，排期/记账不动。
     fn tick_tasks(&mut self) {
         let now = tasks::now_ms();
+        // 先处理超时未回执的 hook 下发：降级走 PTY（(c) 主、(a) 降，冻结稿六）。
+        if !self.pending.is_empty() {
+            let expired: Vec<PendingFire> = self.pending.iter().filter(|p| p.deadline.elapsed() >= self.fire_timeout).cloned().collect();
+            for p in expired {
+                self.pending.retain(|x| !(x.task == p.task && x.seq == p.seq));
+                self.hooks.remove(&p.tab);
+                let r = self.inject_pty(p.tab, &p.task);
+                if let Some(t) = self.tasks.iter_mut().find(|t| t.name == p.task) {
+                    t.last_result.clone_from(&r);
+                    if r.starts_with("fired") {
+                        t.last_fire_ms = Some(tasks::now_ms());
+                    }
+                    self.dirty_tasks = true;
+                    self.dirty_layout = true;
+                }
+                let evt = if r.starts_with("fired") { "task.fired" } else { "task.skipped" };
+                self.push_event(evt, &p.task, p.tab, p.seq, "hook-timeout");
+                self.log(&format!("task {} hook 超时，降级 {r}", p.task));
+            }
+        }
         if self.tasks.iter().all(|t| t.paused || t.next_ms > now) {
             return;
         }
@@ -720,38 +801,48 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
             if self.tasks[i].paused || self.tasks[i].next_ms > now {
                 continue;
             }
-            let (tab_id, name, line, queue) = {
+            let (tab_id, name, message, queue, wi) = {
                 let t = &self.tasks[i];
-                (t.tab, t.name.clone(), tasks::task_line(&t.name, &t.message), t.when_idle == "queue")
+                (t.tab, t.name.clone(), t.message.clone(), t.when_idle == "queue", t.when_idle.clone())
             };
-            let result;
-            let pause;
-            match self.tabs.get_mut(&tab_id) {
-                None => {
-                    // 冻结稿：pane 死/不在，一律 missed，不塞 PTY 缓冲等复活。
-                    result = "missed:not-running".into();
-                    pause = true;
+            let pane_dead = matches!(self.tabs.get(&tab_id), Some(tab) if tab.state.contains("已退出"));
+            let (result, pause) = if pane_dead {
+                ("missed:pane-dead".to_string(), true)
+            } else if !self.tabs.contains_key(&tab_id) {
+                if self.layout.tabs.iter().any(|t| t.id == tab_id) {
+                    // tab 还在布局里只是没拉起（on-demand/懒加载）：本轮跳过，下轮重试；
+                    // 把任务暂停掉等于误杀 lazy tab 的排期。
+                    ("skipped:not-started".to_string(), false)
+                } else {
+                    // tab 已被删除：missed + 暂停，不塞缓冲等复活（冻结稿）。
+                    ("missed:tab-gone".to_string(), true)
                 }
-                Some(tab) if tab.state.contains("已退出") => {
-                    result = "missed:pane-dead".into();
-                    pause = true;
+            } else if self.hooks.contains_key(&tab_id) {
+                // (c) 主通道：hook 知道 pi 真实忙闲（busy 从 before_agent_start 起算），判定在它侧。
+                self.fire_seq += 1;
+                let seq = self.fire_seq;
+                let line = serde_json::json!({
+                    "method": "pi_dock.task_fire",
+                    "params": {"pane_id": format!("tab-{tab_id}"), "task": name.clone(), "seq": seq, "message": message.clone(), "fired_at": now, "when_idle": wi.clone()},
+                });
+                let ok = match self.hooks.get_mut(&tab_id) {
+                    Some(h) => writeln!(h, "{line}").is_ok(),
+                    None => false,
+                };
+                if ok {
+                    self.pending.push(PendingFire { task: name.clone(), seq, tab: tab_id, deadline: std::time::Instant::now() });
+                    ("fired:hook-pending".to_string(), false)
+                } else {
+                    self.hooks.remove(&tab_id);
+                    (self.inject_pty(tab_id, &name), false)
                 }
-                Some(tab) => {
-                    let busy = tab.state.contains("working") || tab.state.contains("blocked");
-                    if busy && !queue {
-                        result = "skipped:busy".into();
-                        pause = false;
-                    } else {
-                        result = match tab.writer.write_all(line.as_bytes()) {
-                            Ok(()) => "fired".into(),
-                            Err(e) => format!("missed:write({e})"),
-                        };
-                        pause = false;
-                    }
-                }
-            }
+            } else if queue || !self.busy_by_osc(tab_id) {
+                (self.inject_pty(tab_id, &name), false)
+            } else {
+                ("skipped:busy".to_string(), false)
+            };
             let t = &mut self.tasks[i];
-            if result == "fired" {
+            if result.starts_with("fired") {
                 t.last_fire_ms = Some(now);
             }
             if pause {
@@ -760,11 +851,116 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
             t.last_result.clone_from(&result);
             tasks::reschedule(t, now);
             self.dirty_tasks = true;
+            self.dirty_layout = true;
+            let evt = if result.starts_with("fired") {
+                "task.fired"
+            } else if result.starts_with("skipped") {
+                "task.skipped"
+            } else {
+                "task.missed"
+            };
+            let seq = self.pending.iter().rev().find(|p| p.task == name).map(|p| p.seq).unwrap_or(0);
+            self.push_event(evt, &name, tab_id, seq, &result);
             log_lines.push(format!("task {name} -> tab #{tab_id}: {result}"));
         }
         for l in log_lines {
             self.log(&l);
         }
+    }
+
+    fn busy_by_osc(&self, tab: u64) -> bool {
+        self.tabs
+            .get(&tab)
+            .map(|t| t.state.contains("working") || t.state.contains("blocked"))
+            .unwrap_or(false)
+    }
+
+    /// (a) 降级通道：PTY 注入 [dock-task 头]。返回 last_result 取值。
+    fn inject_pty(&mut self, tab: u64, name: &str) -> String {
+        let line = match self.tasks.iter().find(|t| t.name == name) {
+            Some(t) => tasks::task_line(&t.name, &t.message),
+            None => return "missed:task-gone".into(),
+        };
+        match self.tabs.get_mut(&tab) {
+            Some(tab) => match tab.writer.write_all(line.as_bytes()) {
+                Ok(()) => "fired:pty".into(),
+                Err(e) => format!("missed:write({e})"),
+            },
+            None => "missed:not-running".into(),
+        }
+    }
+
+    /// hook 长驻消息：hello 登记写端；ack/done 按 (task, seq) 对账（冻结稿八-2）。
+    fn hook_msg(&mut self, tab: u64, method: &str, params: crate::proto::ReportParams, stream: Option<UnixStream>) {
+        match method {
+            "pi_dock.hook_hello" => {
+                if let Some(s) = stream {
+                    self.hooks.insert(tab, s);
+                    self.log(&format!("tab #{tab} hook 长驻连接就绪"));
+                }
+            }
+            "pi_dock.task_ack" | "pi_dock.task_done" => {
+                let (Some(name), Some(seq)) = (params.task.clone(), params.seq) else { return };
+                let skipped = method == "pi_dock.task_ack" && params.state.as_deref() == Some("skipped");
+                self.pending.retain(|p| !(p.task == name && p.seq == seq));
+                let Some(t) = self.tasks.iter_mut().find(|t| t.name == name) else { return };
+                let result = if method == "pi_dock.task_done" {
+                    "done".to_string()
+                } else if skipped {
+                    "skipped:busy:hook".to_string()
+                } else {
+                    "fired:hook".to_string()
+                };
+                t.last_result.clone_from(&result);
+                self.dirty_tasks = true;
+                self.dirty_layout = true;
+                let evt = match result.as_str() {
+                    "done" => "task.done",
+                    "fired:hook" => "task.fired",
+                    _ => "task.skipped",
+                };
+                self.push_event(evt, &name, tab, seq, &result);
+                self.log(&format!("task {name} seq {seq}: {result} (hook)"));
+            }
+            _ => {}
+        }
+    }
+
+    /// 推任务事件给匹配的订阅者；写失败只摘订阅者，绝不因一个死连接影响 tick。
+    fn push_event(&mut self, event: &str, task: &str, tab: u64, seq: u64, detail: &str) {
+        let msg = ServerMsg::Event {
+            event: event.to_string(),
+            task: task.to_string(),
+            tab,
+            seq,
+            detail: detail.to_string(),
+        };
+        let text = match serde_json::to_string(&msg) {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let mut dead: Vec<u64> = Vec::new();
+        for (cid, stream, names) in self.event_clients.iter_mut() {
+            if !names.is_empty() && !names.iter().any(|n| n == task) {
+                continue;
+            }
+            if writeln!(stream, "{text}").is_err() {
+                dead.push(*cid);
+            }
+        }
+        if !dead.is_empty() {
+            self.event_clients.retain(|(cid, _, _)| !dead.contains(cid));
+        }
+    }
+
+    /// 侧栏第二行的任务摘要；无任务时空串（client 直接不拼）。
+    fn task_summary(&self) -> String {
+        let live: Vec<&Task> = self.tasks.iter().filter(|t| !t.paused).collect();
+        if live.is_empty() {
+            return if self.tasks.is_empty() { String::new() } else { "任务全部暂停".into() };
+        }
+        let next = live.iter().map(|t| t.next_ms).min().unwrap_or(0);
+        format!("任务 {} · 下次 {}", live.len(), tasks::fmt_local(next))
     }
 
     /// 一次性 op（send / task_*）：回一行 ack 就收线，绝不注册 client。
@@ -808,9 +1004,10 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                         json!({"op": "ack", "ok": false, "error": format!("tab #{} 不存在（先新建 tab）", t.tab)})
                     } else {
                         t.next_ms = now + (t.next_ms.saturating_sub(now)).max(1_000);
-                        self.dirty_tasks = true;
-                        let _ = tasks::save_tasks(&self.path, &self.tasks);
                         self.tasks.push(t.clone());
+                        self.dirty_tasks = true;
+                        self.dirty_layout = true;
+                        let _ = tasks::save_tasks(&self.path, &self.tasks);
                         json!({"op": "ack", "ok": true, "task": t})
                     }
                 }
@@ -819,6 +1016,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                 Some(i) => {
                     self.tasks.remove(i);
                     self.dirty_tasks = true;
+                    self.dirty_layout = true;
                     let _ = tasks::save_tasks(&self.path, &self.tasks);
                     json!({"op": "ack", "ok": true, "removed": name})
                 }
@@ -898,7 +1096,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
             ClientMsg::Stop => self.exit = true,
             // 已在 attach 线程里用 Ev::Reply 回过；已注册的 client 再发就忽略。
             // 已在 attach 线程里用 Ev::Once 回过；已注册的连接再发就忽略，不当普通消息劫持。
-            ClientMsg::Inject { .. } | ClientMsg::TaskAdd { .. } | ClientMsg::TaskRm { .. } | ClientMsg::TaskList => {}
+            ClientMsg::Inject { .. } | ClientMsg::TaskAdd { .. } | ClientMsg::TaskRm { .. } | ClientMsg::TaskList | ClientMsg::Events { .. } => {}
             ClientMsg::List => {}
         }
     }
@@ -906,6 +1104,9 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
     /// 只关这个客户端正在看的 tab；其他客户端若也在看，视图一并挪到下一个。
     fn close_view(&mut self, from: u64) {
         let Some(id) = self.view_of(from) else { return };
+        // tab 关了，hook 长驻连接和在途 pending 都得销账，不然超时降级往死的 PTY 里写。
+        self.hooks.remove(&id);
+        self.pending.retain(|p| p.tab != id);
         let next = self.order.iter().find(|x| **x != id).copied().unwrap_or(0);
         if let Some(tab) = self.tabs.remove(&id) {
             let pid = tab.pid;
@@ -1210,6 +1411,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                 sidebar_visible,
                 sidebar_width,
                 focused: self.clients[index].view,
+                task_summary: self.task_summary(),
             };
             self.write_to_index(index, &msg);
         }
@@ -1221,6 +1423,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
             sidebar_visible: self.layout.sidebar_visible,
             sidebar_width: self.layout.sidebar_width,
             focused: self.layout.focused,
+            task_summary: self.task_summary(),
         }
     }
 

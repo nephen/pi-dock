@@ -205,20 +205,41 @@ pub fn send(target: &str, text: &str) -> Result<(), String> {
     print_ack(&ack)
 }
 
+/// `pi-dock task add` 的参数拆分：flag 吃掉自己的值，其余按位置落 pos。
+/// 抽成纯函数是为了钉住回归：flag 值泄进 message 曾经只在真联调里暴露。
+#[allow(clippy::type_complexity)]
+pub fn task_add_args(rest: &[String]) -> Result<(Vec<String>, Option<u64>, Option<String>, bool), String> {
+    let (mut pos, mut every, mut at, mut queue) = (Vec::new(), None, None, false);
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--every" => {
+                let v = rest.get(i + 1).ok_or("--every 缺参数")?;
+                every = Some(crate::tasks::parse_duration(v).ok_or(format!("时长看不懂: {v}（认 90s/10m/6h/2d）"))?);
+                i += 2;
+            }
+            "--at" => {
+                at = Some(rest.get(i + 1).ok_or("--at 缺参数")?.clone());
+                i += 2;
+            }
+            "--queue" => {
+                queue = true;
+                i += 1;
+            }
+            o => {
+                pos.push(o.to_string());
+                i += 1;
+            }
+        }
+    }
+    Ok((pos, every, at, queue))
+}
+
 /// `pi-dock task add|list|rm`。add 的日程/文本校验在 tasks::new_task，daemon 会再校一遍。
 pub fn task(sub: &str, rest: &[String]) -> Result<(), String> {
     match sub {
         "add" => {
-            let (mut pos, mut every, mut at, mut queue) = (Vec::new(), None, None, false);
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--every" => { i += 1; let v = rest.get(i).ok_or("--every 缺参数")?; every = Some(crate::tasks::parse_duration(v).ok_or(format!("时长看不懂: {v}（认 90s/10m/6h/2d）"))?); }
-                    "--at" => { i += 1; at = Some(rest.get(i).ok_or("--at 缺参数")?.clone()); }
-                    "--queue" => queue = true,
-                    o => { pos.push(o.to_string()); i += 1; }
-                }
-            }
+            let (pos, every, at, queue) = task_add_args(rest)?;
             if pos.len() < 3 {
                 return Err("用法: pi-dock task add <tab> <名字> [--every 6h|--at 09:00] [--queue] <消息...>".into());
             }
@@ -263,6 +284,30 @@ pub fn task(sub: &str, rest: &[String]) -> Result<(), String> {
             print_ack(&ack)
         }
         other => Err(format!("未知 task 子命令 {other}（add/list/rm）")),
+    }
+}
+
+/// 订阅任务事件：连上→发 events→逐行打印 NDJSON，Ctrl-C 退出。给外部生产者和人用。
+pub fn watch(names: Vec<String>) -> Result<(), String> {
+    let dir = crate::dock_dir();
+    let mut sock = UnixStream::connect(dir.join("pi-dock.sock")).map_err(|e| format!("连不上 daemon: {e}"))?;
+    let msg = serde_json::to_string(&crate::proto::ClientMsg::Events { tasks: names }).map_err(|e| e.to_string())?;
+    sock.write_all(format!("{msg}\n").as_bytes()).map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(sock);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return Ok(()),
+            Ok(_) => {
+                let t = line.trim_end();
+                if t.contains("\"op\":\"ack\"") {
+                    println!("订阅就绪（Ctrl-C 退出）");
+                } else if !t.is_empty() {
+                    println!("{t}");
+                }
+            }
+        }
     }
 }
 
@@ -473,7 +518,7 @@ fn wait_taken(dir: &Path, handoff_sock: &Path, expected: usize) -> Result<(), St
 /// 寻址解析的契约：协议只认 id，名字/子串是 CLI 层的事。
 #[cfg(test)]
 mod cli_tests {
-    use super::resolve_card;
+    use super::{resolve_card, task_add_args};
     use serde_json::json;
 
     fn cards() -> Vec<serde_json::Value> {
@@ -498,5 +543,21 @@ mod cli_tests {
         assert!(resolve_card(&c, "nope").is_err());
         let dup = vec![json!({"id": 2, "name": "x"}), json!({"id": 5, "name": "x"})];
         assert!(resolve_card(&dup, "x").unwrap_err().contains("同名"));
+    }
+
+    #[test]
+    fn task_add_args_flag_values_stay_out_of_message() {
+        // 回归：--every 的值曾经泄进消息（"5s 做晨报"）。
+        let v = |s: &[&str]| -> Vec<String> { s.iter().map(|x| x.to_string()).collect() };
+        let (pos, every, at, queue) = task_add_args(&v(&["1", "morning", "--every", "5s", "做晨报"])).unwrap();
+        assert_eq!(pos, v(&["1", "morning", "做晨报"]));
+        assert_eq!(every, Some(5_000));
+        assert_eq!(at, None);
+        assert!(!queue);
+        let (pos, every, at, queue) = task_add_args(&v(&["bot:x", "n", "--at", "09:00", "--queue", "a b", "--every", "6h"])).unwrap();
+        assert_eq!(pos, v(&["bot:x", "n", "a b"]), "flag 夹在消息中间也要被吃掉");
+        assert_eq!((every, at.as_deref(), queue), (Some(21_600_000), Some("09:00"), true));
+        assert!(task_add_args(&v(&["1", "n", "m", "--every"])).is_err(), "--every 缺值");
+        assert!(task_add_args(&v(&["1", "n", "m", "--every", "wk"])).is_err(), "坏时长");
     }
 }
