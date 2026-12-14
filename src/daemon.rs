@@ -359,7 +359,7 @@ impl World {
                                     let _ = tx.send(Ev::Subscribe(cid, w, tasks));
                                 }
                             }
-                            Ok(Inbound::Op(msg @ (ClientMsg::Inject { .. } | ClientMsg::TaskAdd { .. } | ClientMsg::TaskRm { .. } | ClientMsg::TaskList))) => {
+                            Ok(Inbound::Op(msg @ (ClientMsg::Inject { .. } | ClientMsg::TaskAdd { .. } | ClientMsg::TaskRm { .. } | ClientMsg::TaskToggle { .. } | ClientMsg::TaskList))) => {
                                 if let Some(w) = once.as_mut().and_then(|s| s.try_clone().ok()) {
                                     let _ = tx.send(Ev::Once(w, msg));
                                 }
@@ -1050,17 +1050,31 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                         self.dirty_tasks = true;
                         self.dirty_layout = true;
                         let _ = tasks::save_tasks(&self.path, &self.tasks);
-                        json!({"op": "ack", "ok": true, "task": t})
+                        json!({"op": "ack", "ok": true, "tasks": self.tasks})
                     }
                 }
             },
             ClientMsg::TaskRm { name } => match self.tasks.iter().position(|t| t.name == name) {
                 Some(i) => {
                     self.tasks.remove(i);
+                    self.pending.retain(|p| p.task != name);
                     self.dirty_tasks = true;
                     self.dirty_layout = true;
                     let _ = tasks::save_tasks(&self.path, &self.tasks);
-                    json!({"op": "ack", "ok": true, "removed": name})
+                    json!({"op": "ack", "ok": true, "tasks": self.tasks})
+                }
+                None => json!({"op": "ack", "ok": false, "error": format!("没有任务 {name}")}),
+            },
+            ClientMsg::TaskToggle { name, paused } => match self.tasks.iter_mut().find(|t| t.name == name) {
+                Some(t) => {
+                    t.paused = paused;
+                    if !paused {
+                        tasks::reschedule(t, now);
+                    }
+                    self.dirty_tasks = true;
+                    self.dirty_layout = true;
+                    let _ = tasks::save_tasks(&self.path, &self.tasks);
+                    json!({"op": "ack", "ok": true, "tasks": self.tasks})
                 }
                 None => json!({"op": "ack", "ok": false, "error": format!("没有任务 {name}")}),
             },
@@ -1138,7 +1152,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
             ClientMsg::Stop => self.exit = true,
             // 已在 attach 线程里用 Ev::Reply 回过；已注册的 client 再发就忽略。
             // 已在 attach 线程里用 Ev::Once 回过；已注册的连接再发就忽略，不当普通消息劫持。
-            ClientMsg::Inject { .. } | ClientMsg::TaskAdd { .. } | ClientMsg::TaskRm { .. } | ClientMsg::TaskList | ClientMsg::Events { .. } => {}
+            ClientMsg::Inject { .. } | ClientMsg::TaskAdd { .. } | ClientMsg::TaskRm { .. } | ClientMsg::TaskToggle { .. } | ClientMsg::TaskList | ClientMsg::Events { .. } => {}
             ClientMsg::List => {}
         }
     }

@@ -50,6 +50,18 @@ struct View {
     rename_buf: String,
     menu: Option<(u64, u16, u16, u16)>,
     menu_hover: u8,
+    /// 任务面板（Ctrl+b t / 点摘要行）：看/删/暂停/建，编辑=删重建。
+    task_panel: bool,
+    tasks: Vec<crate::tasks::Task>,
+    task_sel: usize,
+    /// 新建向导步骤：0 无，1 目标，2 名字，3 日程，4 消息。
+    task_wiz: u8,
+    task_buf: String,
+    task_target: u64,
+    task_name: String,
+    task_at: Option<String>,
+    task_every: Option<u64>,
+    task_err: String,
 }
 
 impl View {
@@ -84,6 +96,16 @@ impl View {
             rename_buf: String::new(),
             menu: None,
             menu_hover: 0,
+            task_panel: false,
+            tasks: Vec::new(),
+            task_sel: 0,
+            task_wiz: 0,
+            task_buf: String::new(),
+            task_target: 0,
+            task_name: String::new(),
+            task_at: None,
+            task_every: None,
+            task_err: String::new(),
         }
     }
 }
@@ -277,6 +299,12 @@ fn on_mouse(
                                 send_resize(sock, term, view)?;
                             } else if term.size().is_ok_and(|s| s.height > 1 && m.row + 1 == s.height) {
                                 view.help = !view.help;
+                            } else if m.row == 1 {
+                                // 摘要行：开任务面板（无任务也开，里面能建）。
+                                view.task_panel = true;
+                                view.task_wiz = 0;
+                                view.task_buf.clear();
+                                send(sock, &ClientMsg::TaskList)?;
                             } else if let Some(card) = card_at(view, m.row) {
                                 send(sock, &ClientMsg::Focus { id: card })?;
                             }
@@ -424,6 +452,57 @@ fn take_input(
                     view.rename_buf.pop();
                 }
                 byte if !byte.is_ascii_control() => view.rename_buf.push(byte as char),
+                _ => {}
+            }
+            continue;
+        }
+        if view.task_panel && overlay_takes_key(pending, stall) {
+            let byte = pending.remove(0);
+            if view.task_wiz > 0 {
+                // 向导吃文本输入：只认 Esc 撤整个向导。
+                match byte {
+                    0x1b => {
+                        view.task_wiz = 0;
+                        view.task_buf.clear();
+                        view.task_err.clear();
+                    }
+                    b'\n' | b'\r' => {
+                        if let Err(err) = wiz_advance(sock, term, view) {
+                            view.task_err = err;
+                        }
+                    }
+                    0x7f | 0x08 => {
+                        view.task_buf.pop();
+                    }
+                    byte if !byte.is_ascii_control() => view.task_buf.push(byte as char),
+                    _ => {}
+                }
+                continue;
+            }
+            match byte {
+                0x1b | b'q' => {
+                    view.task_panel = false;
+                    view.task_err.clear();
+                }
+                b'j' => view.task_sel = (view.task_sel + 1).min(view.tasks.len().saturating_sub(1)),
+                b'k' => view.task_sel = view.task_sel.saturating_sub(1),
+                b'n' => {
+                    view.task_wiz = 1;
+                    view.task_buf.clear();
+                    view.task_err.clear();
+                }
+                b'd' | b'p' | b'\r' | b'\n' => {
+                    let wire = match byte {
+                        b'd' => view.tasks.get(view.task_sel).map(|t| ClientMsg::TaskRm { name: t.name.clone() }),
+                        b'p' => view.tasks.get(view.task_sel).map(|t| ClientMsg::TaskToggle { name: t.name.clone(), paused: !t.paused }),
+                        _ => Some(ClientMsg::TaskList),
+                    };
+                    if let Some(m) = wire {
+                        if apply_action(sock, term, view, Action::Wire(m))? {
+                            return Ok(true);
+                        }
+                    }
+                }
                 _ => {}
             }
             continue;
@@ -598,6 +677,103 @@ fn forward(sock: &mut std::os::unix::net::UnixStream, bytes: &[u8]) -> Result<()
     send(sock, &ClientMsg::Input { data: String::from_utf8_lossy(bytes).into_owned() })
 }
 
+/// 向导第 1 步的目标解析：纯数字=tab id；否则按卡片名全等/唯一子串。
+/// 与 CLI 的 update::resolve_card 同优先级（数据源不同：这里用内存卡片）。
+fn resolve_tab_input(view: &View, input: &str) -> Result<u64, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("目标不能为空".into());
+    }
+    if let Ok(id) = input.parse::<u64>() {
+        return view.cards.iter().filter(|c| c.id == id).map(|c| c.id).next().ok_or(format!("没有 tab #{id}"));
+    }
+    let exact: Vec<u64> = view.cards.iter().filter(|c| display_name(&c.name) == input || c.name == input).map(|c| c.id).collect();
+    if exact.len() == 1 {
+        return Ok(exact[0]);
+    }
+    if exact.len() > 1 {
+        return Err(format!("{input} 命中 {} 个同名 tab，用编号", exact.len()));
+    }
+    let sub: Vec<u64> = view.cards.iter().filter(|c| c.name.contains(input)).map(|c| c.id).collect();
+    match sub.len() {
+        1 => Ok(sub[0]),
+        0 => Err(format!("找不到会话 {input}")),
+        n => Err(format!("{input} 匹配到 {n} 个 tab，用编号")),
+    }
+}
+
+/// 向导第 3 步：一行日程。HH:MM → 每天；90s/10m/6h/2d → 间隔。
+fn wiz_schedule(input: &str) -> Result<(Option<u64>, Option<String>), String> {
+    let s = input.trim();
+    if crate::tasks::parse_at(s).is_some() {
+        return Ok((None, Some(s.to_string())));
+    }
+    if let Some(ms) = crate::tasks::parse_duration(s) {
+        return Ok((Some(ms), None));
+    }
+    Err(format!("看不懂 {s}：给 09:00（每天）或 6h/30m/90s/2d（间隔）"))
+}
+
+fn wiz_prompt(step: u8) -> &'static str {
+    match step {
+        1 => "目标 tab（编号或名字）:",
+        2 => "任务名（不能含空格）:",
+        3 => "日程（09:00=每天 · 6h=每隔）:",
+        4 => "消息内容:",
+        _ => "",
+    }
+}
+
+/// 向导回车：校验当前步、推进；第 4 步落 task_add。失败回 Err 留在本步。
+fn wiz_advance(
+    sock: &mut std::os::unix::net::UnixStream,
+    term: &mut Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    view: &mut View,
+) -> Result<(), String> {
+    match view.task_wiz {
+        1 => {
+            view.task_target = resolve_tab_input(view, &view.task_buf)?;
+            view.task_buf.clear();
+            view.task_wiz = 2;
+        }
+        2 => {
+            let name = view.task_buf.trim().to_string();
+            if name.is_empty() || name.contains(' ') || name.contains(']') {
+                return Err("任务名不能为空、含空格或 ]（会破坏 [dock-task 头]）".into());
+            }
+            view.task_name = name;
+            view.task_buf.clear();
+            view.task_wiz = 3;
+        }
+        3 => {
+            let (every, at) = wiz_schedule(&view.task_buf)?;
+            view.task_every = every;
+            view.task_at = at;
+            view.task_buf.clear();
+            view.task_wiz = 4;
+        }
+        4 => {
+            let task = crate::tasks::new_task(
+                &view.task_name,
+                view.task_target,
+                view.task_buf.trim(),
+                view.task_every,
+                view.task_at.as_deref(),
+                "skip",
+                crate::tasks::now_ms(),
+            )?;
+            view.task_wiz = 0;
+            view.task_buf.clear();
+            if apply_action(sock, term, view, Action::Wire(ClientMsg::TaskAdd { task }))? {
+                return Ok(());
+            }
+        }
+        _ => view.task_wiz = 0,
+    }
+    view.task_err.clear();
+    Ok(())
+}
+
 fn prefix_action(view: &mut View, byte: u8) -> Option<Action> {
     match byte {
         b'?' | b'h' => {
@@ -611,6 +787,15 @@ fn prefix_action(view: &mut View, byte: u8) -> Option<Action> {
         b'c' => Some(Action::Wire(ClientMsg::New { args: String::new() })),
         b'x' => Some(Action::Wire(ClientMsg::Close)),
         b'n' => Some(Action::Wire(ClientMsg::Focus { id: neighbor(view, 1) })),
+        b't' => {
+            view.task_panel = !view.task_panel;
+            if view.task_panel {
+                view.task_wiz = 0;
+                view.task_buf.clear();
+                return Some(Action::Wire(ClientMsg::TaskList));
+            }
+            None
+        }
         b'p' => Some(Action::Wire(ClientMsg::Focus { id: neighbor(view, -1) })),
         b',' => {
             view.renaming = true;
@@ -667,6 +852,64 @@ fn term_size() -> (u16, u16) {
 enum Action {
     Quit,
     Wire(ClientMsg),
+}
+
+/// 任务面板尺寸：高 = 标题1 + 任务行(至少占位1) + 分隔/提示/错误最多3 + 向导1；宽按屏。
+fn task_panel_rect(cols: u16, rows: u16, view: &View) -> Rect {
+    let list_rows = view.tasks.len().max(1) as u16;
+    let mut h = 3 + list_rows + if view.task_wiz > 0 { 1 } else { 0 } + if view.task_err.is_empty() { 0 } else { 1 };
+    h = h.min(rows.saturating_sub(2)).max(5);
+    let w = cols.saturating_sub(4).min(72);
+    Rect::new(cols.saturating_sub(w) / 2, rows.saturating_sub(h) / 2, w, h)
+}
+
+fn task_sched_text(t: &crate::tasks::Task) -> String {
+    match (t.at.as_deref(), t.every_ms) {
+        (Some(a), _) => format!("每天 {a}"),
+        (None, Some(e)) => {
+            if e % 3_600_000 == 0 {
+                format!("每 {}h", e / 3_600_000)
+            } else if e % 60_000 == 0 {
+                format!("每 {}m", e / 60_000)
+            } else {
+                format!("每 {}s", e / 1000)
+            }
+        }
+        _ => "?".into(),
+    }
+}
+
+fn task_panel(view: &View, width: u16, height: u16) -> Paragraph<'static> {
+    let key = Style::default().fg(Color::Rgb(137, 180, 250)).add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(Color::Rgb(140, 145, 165));
+    let text = Style::default().fg(Color::Rgb(205, 214, 244));
+    let mut lines = vec![Line::from(vec![
+        Span::styled(format!(" ⏱ 定时任务 {} ", view.tasks.len()), key),
+        Span::styled("j/k选 n建 d删 p停/启 r刷新 Esc关", dim),
+    ])
+    .style(Style::default().bg(Color::Rgb(24, 26, 40)))];
+    if view.tasks.is_empty() {
+        lines.push(Line::from(Span::styled("  还没有任务；按 n 新建，或用 pi-dock task add", text)).style(Style::default().bg(Color::Rgb(24, 26, 40))));
+    }
+    for (i, t) in view.tasks.iter().enumerate() {
+        let mark = if i == view.task_sel { "▸" } else { " " };
+        let state = if t.paused { " ⏸" } else { "" };
+        let line = format!("  {mark} {}  #{}  {}  下次 {}  {}{}", t.name, t.tab, task_sched_text(t), crate::tasks::fmt_local(t.next_ms), t.last_result, state);
+        let style = if t.paused { dim } else { text };
+        lines.push(Line::from(Span::styled(fit(&line, width as usize), style)).style(Style::default().bg(Color::Rgb(24, 26, 40))));
+    }
+    if view.task_wiz > 0 {
+        let line = format!("  {} {}_", wiz_prompt(view.task_wiz), view.task_buf);
+        lines.push(Line::from(Span::styled(fit(&line, width as usize), key)).style(Style::default().bg(Color::Rgb(24, 26, 40))));
+    }
+    if !view.task_err.is_empty() {
+        let line = fit(&format!("  ✗ {}", view.task_err), width as usize);
+        lines.push(Line::from(Span::styled(line, Style::default().fg(Color::Rgb(243, 139, 168)))).style(Style::default().bg(Color::Rgb(24, 26, 40))));
+    }
+    while (lines.len() as u16) < height {
+        lines.push(Line::from(""));
+    }
+    Paragraph::new(lines).style(Style::default().bg(Color::Rgb(24, 26, 40)))
 }
 
 fn clear_cells(buf: &mut ratatui::buffer::Buffer, rect: Rect) {
@@ -812,6 +1055,20 @@ fn apply(view: &mut View, msg: ServerMsg) {
         ServerMsg::HandoffReady { .. } => {}
         // 任务事件只进 `pi-dock watch`，UI 不订，收到也忽略。
         ServerMsg::Event { .. } => {}
+        // 任务面板的刷新源：任何 task_* op 的 ack 都带全量表。
+        ServerMsg::Ack { ok, tasks, error } => {
+            if view.task_panel {
+                if ok {
+                    view.tasks = tasks;
+                    view.task_err.clear();
+                } else {
+                    view.task_err = error;
+                }
+                if view.task_sel >= view.tasks.len() {
+                    view.task_sel = view.tasks.len().saturating_sub(1);
+                }
+            }
+        }
         ServerMsg::Layout { cards, sidebar_visible, sidebar_width, focused, task_summary } => {
             view.cards = cards;
             view.task_summary = task_summary;
@@ -860,6 +1117,11 @@ fn draw(f: &mut ratatui::Frame, view: &mut View) {
     }
     if view.help {
         render_help(f, help_rect(area.width, area.height));
+    }
+    if view.task_panel {
+        let rect = task_panel_rect(area.width, area.height, view);
+        clear_cells(f.buffer_mut(), rect);
+        f.render_widget(task_panel(view, rect.width, rect.height), rect);
     }
     if let Some((_, x, y, width)) = view.menu {
         let rect = Rect::new(x, y, width.min(area.width.saturating_sub(x)), 2.min(area.height.saturating_sub(y)));
@@ -1344,6 +1606,8 @@ fn prefix_bar() -> Paragraph<'static> {
         Span::styled(" 关闭  ", text),
         Span::styled("n/p", key),
         Span::styled(" 切换  ", text),
+        Span::styled("t", key),
+        Span::styled(" 定时任务  ", text),
         Span::styled(",", key),
         Span::styled(" 改名  ", text),
         Span::styled("d", key),
@@ -1479,6 +1743,7 @@ mod tests {
         copy_toast_rect, double_click_area, fit, is_double_click, memory_line, memory_text, shift_area, slice_row,
         mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast, render_help,
         sidebar, system_line, totals_line, word_range, Card, Paint, View,
+        clear_cells, resolve_tab_input, task_panel, task_panel_rect, wiz_schedule,
     };
     use ratatui::buffer::Buffer;
     use ratatui::widgets::Widget;
@@ -1679,6 +1944,67 @@ mod tests {
         let line = totals_line(&view);
         assert!(line.starts_with("  会话"), "会话计数还得打头: {line:?}");
         assert!(line.contains("任务 2 · 下次 09:00"), "摘要拼在行尾: {line:?}");
+    }
+
+    /// 面板辅助：目标解析同 CLI 优先级；日程一行双形态；坏输入必须拒得明明白白。
+    #[test]
+    fn wizard_parsers() {
+        let mut view = View::new();
+        view.cards = vec![
+            Card { id: 3, name: "letter-mp-ops".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: true },
+            Card { id: 8, name: "独立站迁移方案".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false },
+        ];
+        assert_eq!(resolve_tab_input(&view, "3"), Ok(3));
+        assert_eq!(resolve_tab_input(&view, "letter-mp-ops"), Ok(3), "bot 钉名即目标");
+        assert_eq!(resolve_tab_input(&view, "独立站"), Ok(8), "唯一子串");
+        assert!(resolve_tab_input(&view, "9").is_err());
+        assert!(resolve_tab_input(&view, "").is_err());
+        assert!(resolve_tab_input(&view, "i").is_err(), "多命中要报错不猜（ops/独立站 都含… 不含；这里无匹配）");
+
+        assert_eq!(wiz_schedule("09:00"), Ok((None, Some("09:00".into()))));
+        assert_eq!(wiz_schedule("6h"), Ok((Some(21_600_000), None)));
+        assert_eq!(wiz_schedule("30m"), Ok((Some(1_800_000), None)));
+        assert!(wiz_schedule("每天早九点").is_err());
+        assert!(wiz_schedule("0.5d").is_err());
+    }
+
+    /// 面板真渲染：标题/选中符/暂停符/向导行/错误行；高度够得着，不叠底下内容。
+    #[test]
+    fn task_panel_renders_rows_and_wizard() {
+        use crate::tasks::Task;
+        let mut view = View::new();
+        view.task_panel = true;
+        view.tasks = vec![
+            Task { name: "早会".into(), tab: 3, message: "m".into(), every_ms: None, at: Some("09:00".into()), when_idle: "skip".into(), next_ms: 1, last_fire_ms: None, last_result: "done".into(), paused: false },
+            Task { name: "巡检".into(), tab: 8, message: "m".into(), every_ms: Some(1_800_000), at: None, when_idle: "skip".into(), next_ms: 2, last_fire_ms: None, last_result: "skipped:busy".into(), paused: true },
+        ];
+        view.task_sel = 1;
+        view.task_wiz = 3;
+        view.task_buf = "6h".into();
+        view.task_err = "任务名已占用".into();
+        let area = Rect::new(0, 0, 68, 12);
+        let mut buf = Buffer::empty(area);
+        let rect = task_panel_rect(68, 12, &view);
+        clear_cells(&mut buf, rect);
+        task_panel(&view, rect.width, rect.height).render(rect, &mut buf);
+        let row = |r: u16| {
+            let mut s = String::new();
+            let mut col = 0u16;
+            while col < rect.width {
+                let sym = buf[(rect.x + col, rect.y + r)].symbol();
+                col += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                s.push_str(sym);
+            }
+            s
+        };
+        let head = row(0);
+        assert!(head.contains("定时任务 2") && head.contains("n建"), "标题行: {head:?}");
+        assert!(row(1).contains("早会") && row(1).contains("每天 09:00") && !row(1).contains('▸'), "首行未选: {:?}", row(1));
+        let second = row(2);
+        assert!(second.contains('▸') && second.contains("巡检") && second.contains('⏸') && second.contains("每 30m"), "选中+暂停行: {second:?}");
+        let wiz = row(3);
+        assert!(wiz.contains("日程") && wiz.contains("6h_"), "向导行带光标: {wiz:?}");
+        assert!(row(4).contains("任务名已占用"), "错误行: {:?}", row(4));
     }
 
     #[test]

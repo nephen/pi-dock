@@ -80,6 +80,11 @@ pub enum ClientMsg {
     TaskRm {
         name: String,
     },
+    /// 面板里的暂停/恢复：paused 直给目标态；恢复时重排 next_ms（不然过期时钟立刻补火）。
+    TaskToggle {
+        name: String,
+        paused: bool,
+    },
     TaskList,
 }
 
@@ -143,6 +148,15 @@ pub enum ServerMsg {
         seq: u64,
         #[serde(default)]
         detail: String,
+    },
+    /// 一次性 op 的 ack（task_* 带全量任务表）。UI 任务面板靠它刷新。
+    #[serde(rename = "ack")]
+    Ack {
+        ok: bool,
+        #[serde(default)]
+        tasks: Vec<crate::tasks::Task>,
+        #[serde(default)]
+        error: String,
     },
     Screen {
         cursor: [u16; 2],

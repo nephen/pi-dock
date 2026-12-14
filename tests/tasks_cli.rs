@@ -46,8 +46,8 @@ fn one_shot_ops_round_trip_and_task_fires_into_pane() {
     // task_add：成功、重名、野 tab 各验一遍。
     let add = rpc(&d, &task_json("morning", 1, 5_000, "skip"));
     assert_eq!(add["ok"], true, "task_add 该成功: {add}");
-    // next_ms 由 daemon 说了算（不信任发送方的 0）。
-    assert!(add["task"]["next_ms"].as_u64().unwrap() > 0);
+    // next_ms 由 daemon 说了算（不信任发送方的 0），ack 带全表。
+    assert!(add["tasks"][0]["next_ms"].as_u64().unwrap() > 0);
     let dup = rpc(&d, &task_json("morning", 1, 5_000, "skip"));
     assert_eq!(dup["ok"], false, "重名该拒: {dup}");
     let ghost = rpc(&d, &task_json("ghost", 999, 5_000, "skip"));
@@ -78,6 +78,18 @@ fn one_shot_ops_round_trip_and_task_fires_into_pane() {
     assert_eq!(rm["ok"], true, "rm 该成功: {rm}");
     let list = rpc(&d, "{\"op\":\"task_list\"}");
     assert_eq!(list["tasks"].as_array().unwrap().len(), 0);
+
+    // TaskToggle：暂停直给+在飞清理；恢复重排 next 到未来。
+    let add2 = rpc(&d, &task_json("pauseme", 1, 5_000, "skip"));
+    assert_eq!(add2["ok"], true);
+    let tg = rpc(&d, "{\"op\":\"task_toggle\",\"name\":\"pauseme\",\"paused\":true}");
+    assert_eq!(tg["ok"], true, "toggle 该成功: {tg}");
+    assert_eq!(tg["tasks"][0]["paused"], true);
+    let next_paused = tg["tasks"][0]["next_ms"].as_u64().unwrap();
+    let tg2 = rpc(&d, "{\"op\":\"task_toggle\",\"name\":\"pauseme\",\"paused\":false}");
+    assert_eq!(tg2["tasks"][0]["paused"], false);
+    assert!(tg2["tasks"][0]["next_ms"].as_u64().unwrap() > next_paused, "恢复必须重排 next");
+    assert!(rpc(&d, "{\"op\":\"task_toggle\",\"name\":\"nobody\",\"paused\":true}")["ok"] == false, "不存在的任务该拒");
 
     // missed 语义：pane 不在（on-demand 没起或已关）→ 冻结稿要求 missed 而不是塞缓冲。
     let d2dir = std::env::temp_dir().join(format!("pi-dock-it-tasks2-{}", std::process::id()));

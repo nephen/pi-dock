@@ -246,15 +246,15 @@ pub fn task(sub: &str, rest: &[String]) -> Result<(), String> {
             let cards = cards(&crate::dock_dir())?;
             let tab = resolve_card(&cards, &pos[0])?;
             let task = crate::tasks::new_task(&pos[1], tab, &pos[2..].join(" "), every, at.as_deref(), if queue { "queue" } else { "" }, crate::tasks::now_ms())?;
-            let ack = one_shot(&crate::proto::ClientMsg::TaskAdd { task })?;
+            let ack = one_shot(&crate::proto::ClientMsg::TaskAdd { task: task.clone() })?;
             if ack.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                let t = &ack["task"];
-                let sched = match (t["at"].as_str(), t["every_ms"].as_u64()) {
+                let sched = match (task.at.as_deref(), task.every_ms) {
                     (Some(a), _) => format!("每天 {a}"),
                     (None, Some(e)) => format!("每 {}s", e / 1000),
                     _ => "?".into(),
                 };
-                println!("已添加 {}：tab #{}，{sched}，下次 {}", t["name"], t["tab"], crate::tasks::fmt_local(t["next_ms"].as_u64().unwrap_or(0)));
+                let next = ack["tasks"].as_array().and_then(|l| l.iter().find(|t| t["name"] == task.name).and_then(|t| t["next_ms"].as_u64())).unwrap_or(task.next_ms);
+                println!("已添加 {}：tab #{}，{sched}，下次 {}", task.name, task.tab, crate::tasks::fmt_local(next));
                 Ok(())
             } else {
                 Err(ack.get("error").and_then(|e| e.as_str()).unwrap_or("未知错误").to_string())
