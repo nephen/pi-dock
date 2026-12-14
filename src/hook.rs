@@ -130,8 +130,10 @@ function fireTask(p) {
   // 先记 pending 再 ack：sendMessage 抛错时回撤，done 归属按 (task, seq) 对账。
   pending.set(`${task}|${fireSeq}`, { task, seq: fireSeq });
   try {
+    // content 必带 [dock-task 头]：pi 的 convertToLlm 把 custom 转成裸 user 文本，
+    // customType/details 对模型不可见——不带头，记忆防污 addendum 在 (c) 通道就是空转。
     piRef.sendMessage(
-      { customType: "dock-task", content: message, display: true, details: { task, seq: fireSeq } },
+      { customType: "dock-task", content: `[dock-task ${task}] ${message}`, display: true, details: { task, seq: fireSeq } },
       { triggerTurn: true, deliverAs: "followUp" },
     );
   } catch {
