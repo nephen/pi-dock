@@ -47,7 +47,7 @@ struct View {
     status: String,
     status_at: Option<std::time::Instant>,
     renaming: bool,
-    rename_buf: String,
+    rename_buf: Vec<u8>,
     menu: Option<(u64, u16, u16, u16)>,
     menu_hover: u8,
     /// 任务面板（Ctrl+b t / 点摘要行）：看/删/暂停/建，编辑=删重建。
@@ -56,7 +56,7 @@ struct View {
     task_sel: usize,
     /// 新建向导步骤：0 无，1 目标，2 名字，3 日程，4 消息。
     task_wiz: u8,
-    task_buf: String,
+    task_buf: Vec<u8>,
     task_target: u64,
     task_name: String,
     task_at: Option<String>,
@@ -93,14 +93,14 @@ impl View {
             status: String::new(),
             status_at: None,
             renaming: false,
-            rename_buf: String::new(),
+            rename_buf: Vec::new(),
             menu: None,
             menu_hover: 0,
             task_panel: false,
             tasks: Vec::new(),
             task_sel: 0,
             task_wiz: 0,
-            task_buf: String::new(),
+            task_buf: Vec::new(),
             task_target: 0,
             task_name: String::new(),
             task_at: None,
@@ -433,8 +433,8 @@ fn take_input(
             return Ok(false);
         }
         if view.renaming {
-            let byte = pending.remove(0);
-            match byte {
+            // 按字节累积，Enter 时才转字符串：中文一个字的 3 字节不论怎么分批都丢不了。
+            match pending.remove(0) {
                 0x1b => {
                     view.renaming = false;
                     view.rename_buf.clear();
@@ -442,25 +442,21 @@ fn take_input(
                 }
                 b'\n' | b'\r' => {
                     view.renaming = false;
-                    let name = std::mem::take(&mut view.rename_buf);
+                    let name = String::from_utf8_lossy(std::mem::take(&mut view.rename_buf).as_slice()).into_owned();
                     pending.clear();
                     if apply_action(sock, term, view, Action::Wire(ClientMsg::Rename { name }))? {
                         return Ok(true);
                     }
                 }
-                0x7f | 0x08 => {
-                    view.rename_buf.pop();
-                }
-                byte if !byte.is_ascii_control() => view.rename_buf.push(byte as char),
-                _ => {}
+                0x7f | 0x08 => pop_utf8_char(&mut view.rename_buf),
+                b => view.rename_buf.push(b),
             }
             continue;
         }
         if view.task_panel && overlay_takes_key(pending, stall) {
-            let byte = pending.remove(0);
             if view.task_wiz > 0 {
-                // 向导吃文本输入：只认 Esc 撤整个向导。
-                match byte {
+                // 向导同 renaming：按字节累积，不靠时序。只认 Esc 撤整个向导。
+                match pending.remove(0) {
                     0x1b => {
                         view.task_wiz = 0;
                         view.task_buf.clear();
@@ -471,14 +467,12 @@ fn take_input(
                             view.task_err = err;
                         }
                     }
-                    0x7f | 0x08 => {
-                        view.task_buf.pop();
-                    }
-                    byte if !byte.is_ascii_control() => view.task_buf.push(byte as char),
-                    _ => {}
+                    0x7f | 0x08 => pop_utf8_char(&mut view.task_buf),
+                    b => view.task_buf.push(b),
                 }
                 continue;
             }
+            let byte = pending.remove(0);
             match byte {
                 0x1b | b'q' => {
                     view.task_panel = false;
@@ -584,8 +578,22 @@ fn take_input(
         }
         let end = pending.iter().position(|b| *b == 0x02).unwrap_or(pending.len());
         let cut = if end == 0 { 1 } else { end };
-        let bytes: Vec<u8> = pending.drain(..cut).collect();
-        forward(sock, &legacy_keys(&bytes))?;
+        let raw: Vec<u8> = pending.drain(..cut).collect();
+        let bytes = legacy_keys(&raw);
+        // 中文一个字符 3 字节可能被终端分批发到；只发完整 UTF-8 前缀，
+        // 半成品字节送回 pending 等下一轮——不这样 from_utf8_lossy 会把跨批的字拆成乱码。
+        let n = complete_utf8_len(&bytes);
+        if n > 0 {
+            forward(sock, &bytes[..n])?;
+        }
+        if n < bytes.len() {
+            if stall >= 2 {
+                // 等了两拍还补不齐：不是拆分，是坏字节，直通总比吞键好。
+                forward(sock, &bytes[n..])?;
+            } else {
+                pending.splice(0..0, bytes[n..].iter().copied());
+            }
+        }
     }
 }
 
@@ -677,6 +685,27 @@ fn forward(sock: &mut std::os::unix::net::UnixStream, bytes: &[u8]) -> Result<()
     send(sock, &ClientMsg::Input { data: String::from_utf8_lossy(bytes).into_owned() })
 }
 
+/// 字节流里"已经完整"的 UTF-8 前缀长度：尾部半成品字符不算
+///（from_utf8 报 incomplete 时 valid_up_to 正好停在字符边界）。
+fn complete_utf8_len(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(e) => e.valid_up_to(),
+    }
+}
+
+/// 从字节缓冲尾部删掉一个完整字符：UTF-8 续字节是 10xxxxxx（0x80..=0xBF），
+/// 主字节都 ≥0xC0 或 <0x80；删到主字节就停。
+fn pop_utf8_char(buf: &mut Vec<u8>) {
+    let Some(mut last) = buf.pop() else { return };
+    while (0x80..=0xBF).contains(&last) {
+        match buf.pop() {
+            Some(b) => last = b,
+            None => break,
+        }
+    }
+}
+
 /// 向导第 1 步的目标解析：纯数字=tab id；否则按卡片名全等/唯一子串。
 /// 与 CLI 的 update::resolve_card 同优先级（数据源不同：这里用内存卡片）。
 fn resolve_tab_input(view: &View, input: &str) -> Result<u64, String> {
@@ -732,12 +761,13 @@ fn wiz_advance(
 ) -> Result<(), String> {
     match view.task_wiz {
         1 => {
-            view.task_target = resolve_tab_input(view, &view.task_buf)?;
+            let s = String::from_utf8_lossy(&view.task_buf).into_owned();
+            view.task_target = resolve_tab_input(view, &s)?;
             view.task_buf.clear();
             view.task_wiz = 2;
         }
         2 => {
-            let name = view.task_buf.trim().to_string();
+            let name = String::from_utf8_lossy(&view.task_buf).trim().to_string();
             if name.is_empty() || name.contains(' ') || name.contains(']') {
                 return Err("任务名不能为空、含空格或 ]（会破坏 [dock-task 头]）".into());
             }
@@ -746,17 +776,19 @@ fn wiz_advance(
             view.task_wiz = 3;
         }
         3 => {
-            let (every, at) = wiz_schedule(&view.task_buf)?;
+            let s = String::from_utf8_lossy(&view.task_buf).into_owned();
+            let (every, at) = wiz_schedule(&s)?;
             view.task_every = every;
             view.task_at = at;
             view.task_buf.clear();
             view.task_wiz = 4;
         }
         4 => {
+            let message = String::from_utf8_lossy(&view.task_buf).trim().to_string();
             let task = crate::tasks::new_task(
                 &view.task_name,
                 view.task_target,
-                view.task_buf.trim(),
+                &message,
                 view.task_every,
                 view.task_at.as_deref(),
                 "skip",
@@ -899,7 +931,8 @@ fn task_panel(view: &View, width: u16, height: u16) -> Paragraph<'static> {
         lines.push(Line::from(Span::styled(fit(&line, width as usize), style)).style(Style::default().bg(Color::Rgb(24, 26, 40))));
     }
     if view.task_wiz > 0 {
-        let line = format!("  {} {}_", wiz_prompt(view.task_wiz), view.task_buf);
+        let wiz_text = String::from_utf8_lossy(&view.task_buf).into_owned();
+        let line = format!("  {} {}_", wiz_prompt(view.task_wiz), wiz_text);
         lines.push(Line::from(Span::styled(fit(&line, width as usize), key)).style(Style::default().bg(Color::Rgb(24, 26, 40))));
     }
     if !view.task_err.is_empty() {
@@ -1191,7 +1224,7 @@ fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
         lines.push(side_line("", Style::default(), text_w));
     }
     if view.renaming && lines.len() < limit {
-        lines.push(side_line(&format!("改名: {}", view.rename_buf), Style::default(), text_w));
+        lines.push(side_line(&format!("改名: {}", String::from_utf8_lossy(&view.rename_buf)), Style::default(), text_w));
     }
     // 底部固定一行「快捷键」入口。点击区（侧栏最后一行）一直都在，文字被我那次
     // 排版改动顺手删掉了 —— 能点但看不见，等于没有。先补满空白再压上这一行，
@@ -1747,7 +1780,8 @@ mod tests {
         copy_toast_rect, double_click_area, fit, is_double_click, memory_line, memory_text, shift_area, slice_row,
         mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast, render_help,
         sidebar, system_line, totals_line, word_range, Card, Paint, View,
-        clear_cells, resolve_tab_input, task_panel, task_panel_rect, wiz_schedule,
+        clear_cells, pop_utf8_char, resolve_tab_input, task_panel, task_panel_rect, wiz_schedule,
+        complete_utf8_len,
     };
     use ratatui::buffer::Buffer;
     use ratatui::widgets::Widget;
@@ -1994,7 +2028,7 @@ mod tests {
         ];
         view.task_sel = 1;
         view.task_wiz = 3;
-        view.task_buf = "6h".into();
+        view.task_buf = "6h".as_bytes().to_vec();
         view.task_err = "任务名已占用".into();
         let area = Rect::new(0, 0, 68, 12);
         let mut buf = Buffer::empty(area);
@@ -2019,6 +2053,30 @@ mod tests {
         let wiz = row(3);
         assert!(wiz.contains("日程") && wiz.contains("6h_"), "向导行带光标: {wiz:?}");
         assert!(row(4).contains("任务名已占用"), "错误行: {:?}", row(4));
+    }
+
+    /// UTF-8 拆包修复的契约：前缀切在字符边界；半个字符等下一轮而非拆成乱码。
+    #[test]
+    fn utf8_split_safe() {
+        let 中 = "中文".as_bytes();
+        assert_eq!(complete_utf8_len(中), 6, "完整串全收");
+        assert_eq!(complete_utf8_len(&中[..3]), 3, "第二个字只到一半 → 只收第一个");
+        assert_eq!(complete_utf8_len(&中[..4]), 3, "中间断也守边界");
+        assert_eq!(complete_utf8_len(b"ab\xe4"), 2, "孤儿前导字节不发");
+        // 缓冲按字节累积 + 退格删整字：模拟"早会"逐字节入再删
+        let mut buf: Vec<u8> = Vec::new();
+        for b in "早会".as_bytes() {
+            buf.push(*b);
+        }
+        assert_eq!(String::from_utf8_lossy(&buf), "早会");
+        pop_utf8_char(&mut buf);
+        assert_eq!(String::from_utf8_lossy(&buf), "早");
+        pop_utf8_char(&mut buf);
+        assert!(buf.is_empty());
+        // ASCII 退格只删一个
+        buf.extend_from_slice(b"ab");
+        pop_utf8_char(&mut buf);
+        assert_eq!(buf, b"a");
     }
 
     #[test]
