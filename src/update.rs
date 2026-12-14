@@ -274,7 +274,7 @@ pub fn task(sub: &str, rest: &[String]) -> Result<(), String> {
                     _ => "?".into(),
                 };
                 let pause = if t["paused"].as_bool().unwrap_or(false) { " [暂停]" } else { "" };
-                println!("{}  tab #{}  {sched}  下次 {}  上次 {}{pause}", t["name"], t["tab"], crate::tasks::fmt_local(t["next_ms"].as_u64().unwrap_or(0)), t["last_result"].as_str().unwrap_or("未触发"));
+                println!("{}  tab #{}  {sched}  下次 {}  上次 {}{pause}", t["name"].as_str().unwrap_or("?"), t["tab"], crate::tasks::fmt_local(t["next_ms"].as_u64().unwrap_or(0)), t["last_result"].as_str().unwrap_or("未触发"));
             }
             Ok(())
         }
