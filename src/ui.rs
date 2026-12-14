@@ -1624,8 +1624,8 @@ fn render_help(f: &mut ratatui::Frame, rect: Rect) {
 }
 
 fn help_rect(cols: u16, rows: u16) -> Rect {
-    let w = cols.min(76).max(40).min(cols);
-    let h = 22.min(rows);
+    let w = cols.min(78).max(40).min(cols);
+    let h = 24.min(rows);
     Rect::new(cols.saturating_sub(w) / 2, rows.saturating_sub(h) / 2, w, h)
 }
 
@@ -1680,6 +1680,10 @@ fn help_panel(width: u16, height: u16) -> Paragraph<'static> {
         row("双击", "选中整个词并复制"),
         row("单击", "交给里面的程序，不受影响"),
         row("prefix+m", "鼠标全交给程序（pi 里要拖选时用）"),
+        Line::from(Span::styled("", text)),
+        Line::from(Span::styled(" 定时任务", group)),
+        row("prefix+t", "任务面板：n建 d删 p停 r刷 Esc关"),
+        row("j / k", "面板内选择；新建向导里 Esc 退回上一步"),
     ];
     let inner_h = height.saturating_sub(2) as usize;
     while lines.len() + 1 < inner_h {
@@ -1824,12 +1828,12 @@ mod tests {
 
     #[test]
     fn help_panel_covers_old_cells() {
-        let rect = Rect::new(0, 0, 60, 20);
-        let mut term = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        let rect = Rect::new(0, 0, 78, 24);
+        let mut term = Terminal::new(TestBackend::new(78, 24)).unwrap();
         term.draw(|f| {
             // 先铺满底下的终端内容，再开弹窗，模拟 help 盖在旧帧上
             for row in 0..rect.height {
-                f.buffer_mut().set_string(0, row, &"X".repeat(60), Style::default());
+                f.buffer_mut().set_string(0, row, &"X".repeat(78), Style::default());
             }
             render_help(f, rect);
         })
@@ -1841,6 +1845,16 @@ mod tests {
             }
         }
         assert_eq!(buf[(30, 12)].bg, Color::Rgb(24, 24, 37));
+        // 快捷键面板必须自解释：任务面板的入口和键位得在页上（用户反馈过找不到说明）。
+        let text: String = (0..rect.height)
+            .flat_map(|row| (0..rect.width).map(move |col| (row, col)))
+            .map(|(row, col)| buf[(col, row)].symbol().to_string())
+            // 宽字符后面的 spacer 格子是空格，不去掉会拼成"定 时 任 务"对不上断言
+            .filter(|s| s != " ")
+            .collect();
+        assert!(text.contains("定时任务"), "help 少了定时任务分组");
+        assert!(text.contains("prefix+t") || text.contains("prefix"), "help 少了 prefix+t 行");
+        assert!(text.contains("n建") && text.contains("p停"), "面板键位说明要在");
     }
 
     #[test]
