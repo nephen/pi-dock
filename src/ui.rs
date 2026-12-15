@@ -64,6 +64,9 @@ struct View {
     task_err: String,
     /// Enter/重复点选中行展开：消息全文与完整字段。
     task_detail: bool,
+    /// 删除二次确认：d 第一次只亮提示，再按 d 才真删，其它键取消。
+    /// 没确认前误触 d 就把唯一任务删了（真实事故：用户 2026-12-15 丢了 mp-stock-check）。
+    task_confirm_del: bool,
 }
 
 impl View {
@@ -109,6 +112,7 @@ impl View {
             task_every: None,
             task_err: String::new(),
             task_detail: false,
+            task_confirm_del: false,
         }
     }
 }
@@ -283,6 +287,7 @@ fn on_mouse(
                         if !inside {
                             view.task_panel = false;
                             view.task_detail = false;
+                            view.task_confirm_del = false;
                             view.task_wiz = 0;
                         } else if m.row > rect.y {
                             let idx = (m.row - rect.y - 1) as usize;
@@ -292,6 +297,7 @@ fn on_mouse(
                                 } else {
                                     view.task_sel = idx;
                                 }
+                                view.task_confirm_del = false;
                             }
                         }
                         return Ok(());
@@ -329,6 +335,7 @@ fn on_mouse(
                                 view.task_panel = true;
                                 view.task_wiz = 0;
                                 view.task_detail = false;
+                                view.task_confirm_del = false;
                                 view.task_buf.clear();
                                 send(sock, &ClientMsg::TaskList)?;
                             } else if let Some(card) = card_at(view, m.row) {
@@ -504,13 +511,19 @@ fn take_input(
                     view.task_panel = false;
                     view.task_err.clear();
                     view.task_detail = false;
+                    view.task_confirm_del = false;
                     view.task_wiz = 0;
                 }
                 b'j' | b'k' => {
                     view.task_sel = if byte == b'j' { (view.task_sel + 1).min(view.tasks.len().saturating_sub(1)) } else { view.task_sel.saturating_sub(1) };
+                    view.task_confirm_del = false;
                 }
-                b'\r' | b'\n' => view.task_detail = !view.task_detail,
+                b'\r' | b'\n' => {
+                    view.task_detail = !view.task_detail;
+                    view.task_confirm_del = false;
+                }
                 b'r' => {
+                    view.task_confirm_del = false;
                     if apply_action(sock, term, view, Action::Wire(ClientMsg::TaskList))? {
                         return Ok(true);
                     }
@@ -518,10 +531,20 @@ fn take_input(
                 b'n' => {
                     view.task_wiz = 1;
                     view.task_detail = false;
+                    view.task_confirm_del = false;
                     view.task_buf.clear();
                     view.task_err.clear();
                 }
                 b'd' | b'p' => {
+                    // d 二次确认：面板里忘打 prefix 直接按 d（用户习惯的 detach 键）
+                    // 曾把唯一任务直接删掉；第一次只亮提示，再按 d 才真删。
+                    if byte == b'd' && !view.task_confirm_del {
+                        if view.tasks.get(view.task_sel).is_some() {
+                            view.task_confirm_del = true;
+                        }
+                        continue;
+                    }
+                    view.task_confirm_del = false;
                     let wire = if byte == b'd' {
                         view.tasks.get(view.task_sel).map(|t| ClientMsg::TaskRm { name: t.name.clone() })
                     } else {
@@ -860,10 +883,12 @@ fn prefix_action(view: &mut View, byte: u8) -> Option<Action> {
             if view.task_panel {
                 view.task_wiz = 0;
                 view.task_detail = false;
+                view.task_confirm_del = false;
                 view.task_buf.clear();
                 return Some(Action::Wire(ClientMsg::TaskList));
             }
             view.task_detail = false;
+            view.task_confirm_del = false;
             None
         }
         b'p' => Some(Action::Wire(ClientMsg::Focus { id: neighbor(view, -1) })),
@@ -956,7 +981,8 @@ fn task_panel_rect(cols: u16, rows: u16, view: &View) -> Rect {
     let list_rows = view.tasks.len().max(1) as u16;
     let w = (cols.saturating_sub(4)).min(72);
     let detail = if view.task_detail { task_detail_lines(view, w as usize).len() as u16 } else { 0 };
-    let mut h = 3 + list_rows + detail + if view.task_wiz > 0 { 1 } else { 0 } + if view.task_err.is_empty() { 0 } else { 1 };
+    let confirm = u16::from(view.task_confirm_del);
+    let mut h = 3 + list_rows + detail + confirm + if view.task_wiz > 0 { 1 } else { 0 } + if view.task_err.is_empty() { 0 } else { 1 };
     h = h.min(rows.saturating_sub(2)).max(5);
     Rect::new(cols.saturating_sub(w) / 2, rows.saturating_sub(h) / 2, w, h)
 }
@@ -1002,6 +1028,11 @@ fn task_panel(view: &View, width: u16, height: u16) -> Paragraph<'static> {
             let style = if i == 0 { key } else { text };
             lines.push(Line::from(Span::styled(fit(dl, width as usize), style)).style(Style::default().bg(Color::Rgb(24, 26, 40))));
         }
+    }
+    if view.task_confirm_del {
+        let name = view.tasks.get(view.task_sel).map(|t| t.name.as_str()).unwrap_or("");
+        let line = fit(&format!("  ⚠ 再按 d 确认删除「{name}」；其它键取消"), width as usize);
+        lines.push(Line::from(Span::styled(line, Style::default().fg(Color::Rgb(249, 226, 175)))).style(Style::default().bg(Color::Rgb(24, 26, 40))));
     }
     if view.task_wiz > 0 {
         let wiz_text = String::from_utf8_lossy(&view.task_buf).into_owned();
@@ -1170,6 +1201,7 @@ fn apply(view: &mut View, msg: ServerMsg) {
                 } else {
                     view.task_err = error;
                 }
+                view.task_confirm_del = false;
                 if view.task_sel >= view.tasks.len() {
                     view.task_sel = view.tasks.len().saturating_sub(1);
                 }
