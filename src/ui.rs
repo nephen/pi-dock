@@ -1327,7 +1327,8 @@ fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
         // 任务独立一行（用户反馈：挤在会话行尾会被窄侧栏截掉）；点击此行开面板。
         side_line(&task_header(view), Style::default().fg(muted), text_w),
         // 顶栏与卡片的视觉分隔（用户反馈：顶栏和标签之间要有距离）。
-        side_line(&"─".repeat(text_w), Style::default().fg(muted), text_w),
+        // 用 ASCII 连字符：─ 是 East Asian Ambiguous，CJK 字体下可能渲染成宽 2 把边框顶歪。
+        side_line(&"-".repeat(text_w), Style::default().fg(muted), text_w),
     ];
     let start = view.scroll as usize;
     for card in view.cards.iter().skip(start) {
@@ -1413,12 +1414,14 @@ fn totals_line(view: &View) -> String {
     format!("会话 {started}/{}  {}", view.cards.len(), memory_text(total).trim())
 }
 
-/// 任务行：侧栏第三行，点击开任务面板。daemon 给的 task_summary 为空时显提示。
+/// 任务行：侧栏第三行，点击开任务面板。以汉字"任务"开头与"会话"行同格对齐——
+/// 不用 ⏱：它是宽度不定字符（unicode-width 算 1 列，CJK 终端字体常渲染成 2 列 emoji），
+/// 排版宽度与实际渲染不一致会把整行顶歪（用户反馈：左边缘对不齐）。
 fn task_header(view: &View) -> String {
     if view.task_summary.is_empty() {
-        "⏱ 无任务".to_string()
+        "任务 无".to_string()
     } else {
-        format!("⏱ {}", view.task_summary)
+        view.task_summary.clone()
     }
 }
 
@@ -2095,10 +2098,10 @@ mod tests {
         eprintln!("── 侧栏实际渲染 ──\n{}\n────────────────", lines.join("\n"));
         assert!(lines[0].starts_with('×'), "第一行还得是关闭按钮: {:?}", lines[0]);
         assert!(lines[0].contains('G') && lines[0].contains('⌁'), "第一行该有内存和负载: {:?}", lines[0]);
-        assert!(lines[1].contains("会话 1/2"), "第二行该是汇总: {:?}", lines[1]);
+        assert!(lines[1].starts_with("会话 1/2"), "第二行该是汇总、汉字顶格开头: {:?}", lines[1]);
         assert!(!lines[1].contains("任务"), "会话行不再拼任务: {:?}", lines[1]);
-        assert!(lines[2].contains('⏱') && lines[2].contains("任务 2 · 下次 09:00"), "第三行独立任务行: {:?}", lines[2]);
-        assert!(lines[3].contains('─'), "第四行该是分隔线: {:?}", lines[3]);
+        assert!(lines[2].starts_with("任务 2 · 下次 09:00"), "第三行独立任务行、汉字开头与会话行同格: {:?}", lines[2]);
+        assert!(lines[3].contains('-'), "第四行该是分隔线: {:?}", lines[3]);
         assert!(lines[4].contains("重写 herdr"), "第五行该是第一张卡的标题: {:?}", lines[4]);
         assert!(lines[6].contains('▓') && lines[6].contains("312M"), "卡内第三行该是内存条: {:?}", lines[6]);
         assert!(lines[7].contains("标签排版不好看"), "卡内第四行该是摘要: {:?}", lines[7]);
@@ -2144,10 +2147,10 @@ mod tests {
         let mut view = View::new();
         view.cards = vec![Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false }];
         // 无任务：任务行显占位，会话行永不拼任务。
-        assert_eq!(task_header(&view), "⏱ 无任务");
+        assert_eq!(task_header(&view), "任务 无");
         assert!(!totals_line(&view).contains("任务"));
         view.task_summary = "任务 2 · 下次 09:00".into();
-        assert_eq!(task_header(&view), "⏱ 任务 2 · 下次 09:00");
+        assert_eq!(task_header(&view), "任务 2 · 下次 09:00");
         assert!(totals_line(&view).starts_with("会话"), "会话行保持纯净: {:?}", totals_line(&view));
         assert!(!totals_line(&view).contains("任务 2"), "会话行不再拼任务");
     }
