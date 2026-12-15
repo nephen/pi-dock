@@ -330,7 +330,8 @@ fn on_mouse(
                         }
                         MouseEventKind::Down(MouseButton::Left) if on_sidebar && !view.dragging => {
                             view.dragging = false;
-                            if m.row == 0 {
+                            if m.row == 0 && m.column <= 1 {
+                                // 只有点到 × 本体才关侧栏：整行可点会误伤（用户反馈：没点 × 也被关）。
                                 view.sidebar_visible = false;
                                 send(sock, &ClientMsg::Sidebar { visible: false, width: view.sidebar_width })?;
                                 send_resize(sock, term, view)?;
@@ -1139,13 +1140,14 @@ mod card_tests {
             Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
             Card { id: 5, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
         ];
-        // 头三行是系统状态/会话/任务，卡片从第 3 行开始，每张 5 行。
+        // 头四行是系统状态/会话/任务/分隔线，卡片从第 4 行开始，每张 5 行。
         assert_eq!(card_at(&view, 0), None);
         assert_eq!(card_at(&view, 1), None);
         assert_eq!(card_at(&view, 2), None);
-        assert_eq!(card_at(&view, 3), Some(1));
-        assert_eq!(card_at(&view, 7), Some(1));
-        assert_eq!(card_at(&view, 8), Some(5));
+        assert_eq!(card_at(&view, 3), None);
+        assert_eq!(card_at(&view, 4), Some(1));
+        assert_eq!(card_at(&view, 8), Some(1));
+        assert_eq!(card_at(&view, 9), Some(5));
         assert_eq!(display_name("π - Simple Greeting Hello"), "Simple Greeting Hello");
         assert_eq!(display_name("π - Simple Greeting Hello"), "Simple Greeting Hello");
         assert_eq!(display_name("π"), "π");
@@ -1310,9 +1312,9 @@ fn max_scroll(cards: usize, height: u16) -> u16 {
     cards.saturating_sub(visible.max(1)) as u16
 }
 
-/// 侧栏顶部占三行（系统状态 + 会话汇总 + 任务），每张卡片固定五行。
+/// 侧栏顶部占四行（系统状态 + 会话汇总 + 任务 + 分隔线），每张卡片固定五行。
 /// card_at / max_scroll / 这里的渲染必须共用同一组常量，否则点击会选错 tab。
-const HEADER_ROWS: usize = 3;
+const HEADER_ROWS: usize = 4;
 const CARD_ROWS: usize = 5;
 
 fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
@@ -1324,6 +1326,8 @@ fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
         side_line(&totals_line(view), Style::default().fg(muted), text_w),
         // 任务独立一行（用户反馈：挤在会话行尾会被窄侧栏截掉）；点击此行开面板。
         side_line(&task_header(view), Style::default().fg(muted), text_w),
+        // 顶栏与卡片的视觉分隔（用户反馈：顶栏和标签之间要有距离）。
+        side_line(&"─".repeat(text_w), Style::default().fg(muted), text_w),
     ];
     let start = view.scroll as usize;
     for card in view.cards.iter().skip(start) {
@@ -1402,19 +1406,19 @@ fn memory_text(mb: u64) -> String {
     }
 }
 
-/// 汇总行：已启动/总数 + 这些会话合计吃多少内存。
+/// 汇总行：已启动/总数 + 这些会话合计吃多少内存。左缘顶格，与卡片图标对齐。
 fn totals_line(view: &View) -> String {
     let started = view.cards.iter().filter(|c| c.memory_mb > 0).count();
     let total: u64 = view.cards.iter().map(|c| c.memory_mb).sum();
-    format!("  会话 {started}/{}  {}", view.cards.len(), memory_text(total).trim())
+    format!("会话 {started}/{}  {}", view.cards.len(), memory_text(total).trim())
 }
 
 /// 任务行：侧栏第三行，点击开任务面板。daemon 给的 task_summary 为空时显提示。
 fn task_header(view: &View) -> String {
     if view.task_summary.is_empty() {
-        "  ⏱ 无任务".to_string()
+        "⏱ 无任务".to_string()
     } else {
-        format!("  ⏱ {}", view.task_summary)
+        format!("⏱ {}", view.task_summary)
     }
 }
 
@@ -2071,11 +2075,11 @@ mod tests {
         ];
         view.focused = 1;
         view.task_summary = "任务 2 · 下次 09:00".into();
-        let area = Rect::new(0, 0, 32, 14);
+        let area = Rect::new(0, 0, 32, 15);
         let mut buf = Buffer::empty(area);
-        sidebar(&view, 32, 14).render(area, &mut buf);
+        sidebar(&view, 32, 15).render(area, &mut buf);
         // 宽字符会占两格，第二格是 spacer；按显示宽度推进才不会在中文之间多出空格。
-        let lines: Vec<String> = (0..14u16)
+        let lines: Vec<String> = (0..15u16)
             .map(|row| {
                 let mut line = String::new();
                 let mut col = 0u16;
@@ -2094,16 +2098,17 @@ mod tests {
         assert!(lines[1].contains("会话 1/2"), "第二行该是汇总: {:?}", lines[1]);
         assert!(!lines[1].contains("任务"), "会话行不再拼任务: {:?}", lines[1]);
         assert!(lines[2].contains('⏱') && lines[2].contains("任务 2 · 下次 09:00"), "第三行独立任务行: {:?}", lines[2]);
-        assert!(lines[3].contains("重写 herdr"), "第四行该是第一张卡的标题: {:?}", lines[3]);
-        assert!(lines[5].contains('▓') && lines[5].contains("312M"), "卡内第三行该是内存条: {:?}", lines[5]);
-        assert!(lines[6].contains("标签排版不好看"), "卡内第四行该是摘要: {:?}", lines[6]);
-        assert_eq!(lines[7].replace('│', "").trim(), "", "卡间该有间隔行: {:?}", lines[7]);
-        assert!(lines[8].contains("千岛"), "第二张卡该从第九行开始: {:?}", lines[8]);
-        assert!(lines[10].contains("未启动"), "未启动的 tab 内存行要标出来: {:?}", lines[10]);
-        assert!(!lines[9].contains("未启动"), "「未启动」不该重复出现在 activity 行: {:?}", lines[9]);
+        assert!(lines[3].contains('─'), "第四行该是分隔线: {:?}", lines[3]);
+        assert!(lines[4].contains("重写 herdr"), "第五行该是第一张卡的标题: {:?}", lines[4]);
+        assert!(lines[6].contains('▓') && lines[6].contains("312M"), "卡内第三行该是内存条: {:?}", lines[6]);
+        assert!(lines[7].contains("标签排版不好看"), "卡内第四行该是摘要: {:?}", lines[7]);
+        assert_eq!(lines[8].replace('│', "").trim(), "", "卡间该有间隔行: {:?}", lines[8]);
+        assert!(lines[9].contains("千岛"), "第二张卡该从第十行开始: {:?}", lines[9]);
+        assert!(lines[11].contains("未启动"), "未启动的 tab 内存行要标出来: {:?}", lines[11]);
+        assert!(!lines[10].contains("未启动"), "「未启动」不该重复出现在 activity 行: {:?}", lines[10]);
         // 回归：侧栏底部那行「快捷键」入口在排版重构时被删掉了，点击区始终还在，
         // 但没文字就没人知道能点 —— 必须贴底常驻。
-        assert_eq!(lines[13].replace('│', "").trim(), "快捷键", "侧栏最后一行该是快捷键入口: {:?}", lines[13]);
+        assert_eq!(lines[14].replace('│', "").trim(), "快捷键", "侧栏最后一行该是快捷键入口: {:?}", lines[14]);
     }
 
     /// bot 卡片的名字行带 🤖 前缀，普通卡片不带；前缀占两格也不能顶穿侧栏宽度。
@@ -2115,9 +2120,9 @@ mod tests {
             Card { id: 2, name: "千岛".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
         ];
         view.focused = 1;
-        let area = Rect::new(0, 0, 24, 14);
+        let area = Rect::new(0, 0, 24, 15);
         let mut buf = Buffer::empty(area);
-        sidebar(&view, 24, 14).render(area, &mut buf);
+        sidebar(&view, 24, 15).render(area, &mut buf);
         let row = |r: u16| {
             let mut s = String::new();
             let mut col = 0u16;
@@ -2128,10 +2133,10 @@ mod tests {
             }
             s
         };
-        let name0 = row(3);
+        let name0 = row(4);
         assert!(name0.contains("🤖") && name0.contains("pi-dock-dev"), "bot 卡该有标记: {name0:?}");
         assert_eq!(name0.matches('│').count(), 1, "右边框不能被顶出第二根: {name0:?}");
-        assert!(!row(8).contains('🤖'), "普通卡不该带标记");
+        assert!(!row(9).contains('🤖'), "普通卡不该带标记");
     }
 
     #[test]
@@ -2139,11 +2144,11 @@ mod tests {
         let mut view = View::new();
         view.cards = vec![Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false }];
         // 无任务：任务行显占位，会话行永不拼任务。
-        assert_eq!(task_header(&view), "  ⏱ 无任务");
+        assert_eq!(task_header(&view), "⏱ 无任务");
         assert!(!totals_line(&view).contains("任务"));
         view.task_summary = "任务 2 · 下次 09:00".into();
-        assert_eq!(task_header(&view), "  ⏱ 任务 2 · 下次 09:00");
-        assert!(totals_line(&view).starts_with("  会话"), "会话行保持纯净: {:?}", totals_line(&view));
+        assert_eq!(task_header(&view), "⏱ 任务 2 · 下次 09:00");
+        assert!(totals_line(&view).starts_with("会话"), "会话行保持纯净: {:?}", totals_line(&view));
         assert!(!totals_line(&view).contains("任务 2"), "会话行不再拼任务");
     }
 
@@ -2278,9 +2283,9 @@ mod tests {
             Card { id: 2, name: "普通".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
         ];
         view.focused = 1;
-        let area = Rect::new(0, 0, 24, 14);
+        let area = Rect::new(0, 0, 24, 15);
         let mut buf = Buffer::empty(area);
-        sidebar(&view, 24, 14).render(area, &mut buf);
+        sidebar(&view, 24, 15).render(area, &mut buf);
         let row = |r: u16| {
             let mut s = String::new();
             let mut col = 0u16;
@@ -2291,11 +2296,11 @@ mod tests {
             }
             s
         };
-        assert!(row(3).contains("📌") && row(3).contains("重要会话"), "置顶卡该带 📌: {:?}", row(3));
+        assert!(row(4).contains("📌") && row(4).contains("重要会话"), "置顶卡该带 📌: {:?}", row(4));
         // 📌 必须在行尾角标位：名字之后、紧贴右边框，不挤左侧排版。
-        let r2 = row(3);
+        let r2 = row(4);
         assert!(r2.find("📌").unwrap() > r2.find("重要会话").unwrap(), "📌 该在名字后面: {r2:?}");
-        assert!(!row(8).contains("📌"), "普通卡不带 📌: {:?}", row(8));
+        assert!(!row(9).contains("📌"), "普通卡不带 📌: {:?}", row(9));
         // 菜单：未置顶显"📌 置顶"，已置顶显"取消置顶"；第三行命中 item 2。
         let render_menu = |pinned: bool| -> String {
             let mut b = Buffer::empty(Rect::new(0, 0, 16, 3));
@@ -2335,7 +2340,7 @@ mod tests {
             Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 300, bot: false, pinned: false },
             Card { id: 2, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
         ];
-        assert_eq!(totals_line(&view), "  会话 1/2  300M");
+        assert_eq!(totals_line(&view), "会话 1/2  300M");
         // 顶部系统状态在 Linux 上必须真读得到数，不能是空串。
         let line = system_line();
         assert!(line.contains('G') && line.contains('⌁'), "系统状态行: {line:?}");
