@@ -1106,7 +1106,7 @@ fn tab_menu(hover: u8, width: u16, pinned: bool) -> Paragraph<'static> {
         };
         Line::from(Span::styled(fit(&format!(" {label}"), width as usize), style))
     };
-    let pin_label = if pinned { "取消置顶" } else { "★ 置顶" };
+    let pin_label = if pinned { "取消置顶" } else { "📌 置顶" };
     Paragraph::new(vec![row("重命名", hover == 0), row(pin_label, hover == 1), row("关闭", hover == 2)])
 }
 
@@ -1337,17 +1337,16 @@ fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
         let marker = if card.bot { "🤖 " } else { "" };
         let name_txt = format!("{} {}{}", icon(&card.state), marker, display_name(&card.name));
         if card.pinned {
-            // ★ 放行尾当角标（右侧贴 │）：左侧排版与普通卡完全一致，名字截到 text_w-2 给星留位。
-            // 选中态跟随整条反白，非选中用黄色醒目。
-            let star = if on {
-                Style::default().fg(Color::Black).bg(Color::White).add_modifier(Modifier::BOLD)
+            // 📌 放行尾当角标（右侧贴 │）：左侧排版与普通卡完全一致，名字截到 text_w-2 给图钉留位。
+            // emoji 自带颜色，fg 无效；只在选中反白时补 bg 保持高亮条连续。
+            let pin_style = if on {
+                Style::default().bg(Color::White)
             } else {
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                Style::default()
             };
             lines.push(Line::from(vec![
                 Span::styled(fit(&name_txt, text_w.saturating_sub(2)), title),
-                Span::styled(" ", title),
-                Span::styled("★", star),
+                Span::styled("📌", pin_style),
                 Span::styled("│", Style::default().fg(Color::DarkGray)),
             ]));
         } else {
@@ -1848,7 +1847,7 @@ fn help_panel(width: u16, height: u16) -> Paragraph<'static> {
         row("prefix+n / p", "下一个 / 上一个"),
         row("prefix+1..9", "切到第几个"),
         row("prefix+," , "改名"),
-        row("prefix+P", "置顶/取消置顶（置顶排最前、带 ★）"),
+        row("prefix+P", "置顶/取消置顶（置顶排最前、行尾带 📌）"),
         row("prefix+d", "离开，会话继续跑"),
         row("prefix+?", "本页"),
         Line::from(Span::styled("", text)),
@@ -2260,7 +2259,7 @@ mod tests {
         assert!(r1.height > r0.height, "详情要撑高面板 {:?} vs {:?}", r1.height, r0.height);
     }
 
-    /// 置顶卡：名字行带 ★，普通卡不带；菜单第三行是置顶/取消置顶。
+    /// 置顶卡：名字行行尾带 📌，普通卡不带；菜单第二行是置顶/取消置顶。
     #[test]
     fn pinned_card_gets_star_and_menu_has_pin_row() {
         let mut view = View::new();
@@ -2282,12 +2281,12 @@ mod tests {
             }
             s
         };
-        assert!(row(2).contains('★') && row(2).contains("重要会话"), "置顶卡该带 ★: {:?}", row(2));
-        // ★ 必须在行尾角标位：名字之后、紧贴右边框，不挤左侧排版。
+        assert!(row(2).contains("📌") && row(2).contains("重要会话"), "置顶卡该带 📌: {:?}", row(2));
+        // 📌 必须在行尾角标位：名字之后、紧贴右边框，不挤左侧排版。
         let r2 = row(2);
-        assert!(r2.find('★').unwrap() > r2.find("重要会话").unwrap(), "★ 该在名字后面: {r2:?}");
-        assert!(!row(7).contains('★'), "普通卡不带 ★: {:?}", row(7));
-        // 菜单：未置顶显"★ 置顶"，已置顶显"取消置顶"；第三行命中 item 2。
+        assert!(r2.find("📌").unwrap() > r2.find("重要会话").unwrap(), "📌 该在名字后面: {r2:?}");
+        assert!(!row(7).contains("📌"), "普通卡不带 📌: {:?}", row(7));
+        // 菜单：未置顶显"📌 置顶"，已置顶显"取消置顶"；第三行命中 item 2。
         let render_menu = |pinned: bool| -> String {
             let mut b = Buffer::empty(Rect::new(0, 0, 16, 3));
             tab_menu(1, 16, pinned).render(Rect::new(0, 0, 16, 3), &mut b);
@@ -2306,7 +2305,7 @@ mod tests {
                 .join("\n")
         };
         let m = render_menu(false);
-        assert!(m.contains("重命名") && m.contains("★ 置顶") && m.contains("关闭"), "菜单三行: {m:?}");
+        assert!(m.contains("重命名") && m.contains("📌 置顶") && m.contains("关闭"), "菜单三行: {m:?}");
         assert!(render_menu(true).contains("取消置顶"), "已置顶显取消");
         assert_eq!(menu_hit(9, 0, 5, 16, 3, 7), Some((9, 2)), "第三行该是 item 2");
         assert_eq!(menu_hit(9, 0, 5, 16, 3, 8), None, "第四行不在菜单里");
