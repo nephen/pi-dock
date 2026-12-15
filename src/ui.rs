@@ -485,9 +485,11 @@ fn take_input(
             return Ok(false);
         }
         if view.renaming {
-            // 残留鼠标序列（开改名那次点击的 Up 半截）不能当输入吃：首字节 0x1b 会被
-            // 当 Esc 瞬间取消改名——右键改名失效的根因。整段当鼠标事件消化掉。
-            if mouse_prefix(pending) {
+            // 鼠标残序（开改名那次点击的 Up 半截）不能当输入吃：首字节 0x1b 会被
+            // 当 Esc 瞬间取消改名。但守卫只认"已经是 \x1b[< 开头"的序列——
+            // 裸 Esc 单字节也是鼠标序的真前缀，若用 mouse_prefix 会把 Esc 当残序
+            // 吞掉导致改名退不出去（9627d52 的回归，用户报）。
+            if pending.starts_with(b"\x1b[<") {
                 if let Some(len) = complete_mouse(pending) {
                     pending.drain(..len);
                     continue;
@@ -520,8 +522,8 @@ fn take_input(
         }
         if view.task_panel && overlay_takes_key(pending, stall) {
             if view.task_wiz > 0 {
-                // 同 renaming：鼠标残留序列整段消化，不让 0x1b 混进输入流。
-                if mouse_prefix(pending) {
+                // 同 renaming：只认 \x1b[< 开头的鼠标残序，裸 Esc 必须能撤向导。
+                if pending.starts_with(b"\x1b[<") {
                     if let Some(len) = complete_mouse(pending) {
                         pending.drain(..len);
                         continue;
@@ -1441,7 +1443,7 @@ fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
         lines.push(side_line("", Style::default(), text_w));
     }
     if view.renaming && lines.len() < limit {
-        lines.push(side_line(&format!("改名: {}", String::from_utf8_lossy(&view.rename_buf)), Style::default(), text_w));
+        lines.push(side_line(&format!("改名: {}", if view.rename_buf.is_empty() { "（Enter 确认 / Esc 取消）".to_string() } else { String::from_utf8_lossy(&view.rename_buf).into_owned() }), Style::default(), text_w));
     }
     // 底部固定一行「快捷键」入口。点击区（侧栏最后一行）一直都在，文字被我那次
     // 排版改动顺手删掉了 —— 能点但看不见，等于没有。先补满空白再压上这一行，
