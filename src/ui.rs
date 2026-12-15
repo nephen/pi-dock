@@ -1335,8 +1335,24 @@ fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
         };
         let sub = if on { Style::default().fg(Color::Black).bg(Color::White) } else { Style::default().fg(muted) };
         let marker = if card.bot { "🤖 " } else { "" };
-        let pin = if card.pinned { "★ " } else { "" };
-        lines.push(side_line(&format!("{pin}{} {}{}", icon(&card.state), marker, display_name(&card.name)), title, text_w));
+        let name_txt = format!("{} {}{}", icon(&card.state), marker, display_name(&card.name));
+        if card.pinned {
+            // ★ 放行尾当角标（右侧贴 │）：左侧排版与普通卡完全一致，名字截到 text_w-2 给星留位。
+            // 选中态跟随整条反白，非选中用黄色醒目。
+            let star = if on {
+                Style::default().fg(Color::Black).bg(Color::White).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(fit(&name_txt, text_w.saturating_sub(2)), title),
+                Span::styled(" ", title),
+                Span::styled("★", star),
+                Span::styled("│", Style::default().fg(Color::DarkGray)),
+            ]));
+        } else {
+            lines.push(side_line(&name_txt, title, text_w));
+        }
         let mid = match (card.model.is_empty(), card.activity.as_str()) {
             (true, "" | "—") => String::new(),
             (true, activity) => activity.to_string(),
@@ -2267,6 +2283,9 @@ mod tests {
             s
         };
         assert!(row(2).contains('★') && row(2).contains("重要会话"), "置顶卡该带 ★: {:?}", row(2));
+        // ★ 必须在行尾角标位：名字之后、紧贴右边框，不挤左侧排版。
+        let r2 = row(2);
+        assert!(r2.find('★').unwrap() > r2.find("重要会话").unwrap(), "★ 该在名字后面: {r2:?}");
         assert!(!row(7).contains('★'), "普通卡不带 ★: {:?}", row(7));
         // 菜单：未置顶显"★ 置顶"，已置顶显"取消置顶"；第三行命中 item 2。
         let render_menu = |pinned: bool| -> String {
