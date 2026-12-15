@@ -43,6 +43,9 @@ struct View {
     /// 复制反馈是成功还是失败，决定 toast 的边框颜色。
     status_ok: bool,
     selection: Option<(u16, u16, u16, u16)>,
+    /// 选区文本快照：高亮锚在屏幕坐标上，pane 内容一滚动就错位——
+    /// 新帧到达时重抽选区文本比对，变了就清高亮（用户反馈：滚动后高亮盖错字）。
+    selection_text: String,
     /// 复制结果的提示，几秒后自动消失。
     status: String,
     status_at: Option<std::time::Instant>,
@@ -95,6 +98,7 @@ impl View {
             mouse_passthrough: false,
             status_ok: true,
             selection: None,
+            selection_text: String::new(),
             status: String::new(),
             status_at: None,
             renaming: false,
@@ -392,7 +396,7 @@ fn on_mouse(
                             if let Some((anchor, _, _)) = view.selecting {
                                 let pos = (m.column, m.row);
                                 view.selecting = Some((anchor, pos, pos != anchor));
-                                view.selection = Some(norm(anchor, pos));
+                                set_selection(view, norm(anchor, pos), side);
                             }
                         }
                         // 松手：拖过就框选复制；没拖过就把这一次点击补发给程序。
@@ -403,7 +407,7 @@ fn on_mouse(
                                 if moved {
                                     let area = norm(anchor, end);
                                     report_copy(view, copy_text(&selected_text(&view.rows, shift_area(area, side))));
-                                    view.selection = Some(area);
+                                    set_selection(view, area, side);
                                     view.last_click = None;
                                 } else if let Some((col, row)) = click {
                                     // 双击 = 选中光标下的整个词并复制，和拖动共用一条路径
@@ -412,7 +416,7 @@ fn on_mouse(
                                         // anchor 是屏幕坐标；click 是 pane 坐标，别混用。
                                         if let Some(area) = double_click_area(&view.rows, side, anchor.0, anchor.1) {
                                             report_copy(view, copy_text(&selected_text(&view.rows, shift_area(area, side))));
-                                            view.selection = Some(area);
+                                            set_selection(view, area, side);
                                         }
                                         view.last_click = None;
                                     } else {
@@ -433,7 +437,7 @@ fn on_mouse(
                                 MouseEventKind::Drag(MouseButton::Left) => {
                                     if let Some((anchor, _, _)) = view.selecting {
                                         view.selecting = Some((anchor, pos, pos != anchor));
-                                        view.selection = Some(norm(anchor, pos));
+                                        set_selection(view, norm(anchor, pos), side);
                                     }
                                 }
                                 MouseEventKind::Up(MouseButton::Left) => {
@@ -441,12 +445,12 @@ fn on_mouse(
                                         if moved {
                                             let area = norm(anchor, end);
                                             report_copy(view, copy_text(&selected_text(&view.rows, shift_area(area, side))));
-                                            view.selection = Some(area);
+                                            set_selection(view, area, side);
                                             view.last_click = None;
                                         } else if is_double_click(view.last_click, pos.0, pos.1, std::time::Instant::now(), std::time::Duration::from_millis(400)) {
                                             if let Some(area) = double_click_area(&view.rows, side, pos.0, pos.1) {
                                                 report_copy(view, copy_text(&selected_text(&view.rows, shift_area(area, side))));
-                                                view.selection = Some(area);
+                                                set_selection(view, area, side);
                                             }
                                             view.last_click = None;
                                         } else {
@@ -1242,6 +1246,14 @@ fn apply(view: &mut View, msg: ServerMsg) {
             view.hide_cursor = hide_cursor;
             view.mouse = mouse;
             view.rows = rows.into_iter().map(flatten_row).collect();
+            // 高亮锚在屏幕坐标：内容滚动/变化后旧高亮必然错位——选区文本与快照
+            // 不一致就清；内容没动（如别处 spinner）则保留。
+            if let Some(area) = view.selection {
+                if selected_text(&view.rows, shift_area(area, view.side)) != view.selection_text {
+                    view.selection = None;
+                    view.selection_text.clear();
+                }
+            }
         }
         ServerMsg::Bye => {}
     }
@@ -1484,6 +1496,13 @@ fn screen_para(view: &View) -> Paragraph<'static> {
     }
     let lines = view.rows.iter().map(|runs| Line::from(paint_line(runs))).collect::<Vec<_>>();
     Paragraph::new(lines)
+}
+
+/// 选区高亮与其文本快照一起落：新帧到达时 apply() 重抽选区文本比对，
+/// 不一致（内容被滚走/变化）即清高亮，避免高亮盖在错位内容上。
+fn set_selection(view: &mut View, area: (u16, u16, u16, u16), side: u16) {
+    view.selection_text = selected_text(&view.rows, shift_area(area, side));
+    view.selection = Some(area);
 }
 
 fn mark_selection(buf: &mut ratatui::buffer::Buffer, selection: Option<(u16, u16, u16, u16)>, cols: u16, rows: u16) {
@@ -1936,12 +1955,13 @@ fn fit(s: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        copy_toast_rect, double_click_area, fit, is_double_click, memory_line, memory_text, shift_area, slice_row,
+        apply, copy_toast_rect, double_click_area, fit, is_double_click, memory_line, memory_text, shift_area, slice_row,
         mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast, render_help,
         sidebar, system_line, totals_line, word_range, Card, Paint, View,
-        clear_cells, pop_utf8_char, resolve_tab_input, task_detail_lines, task_header, task_panel, task_panel_rect, wiz_schedule,
+        clear_cells, pop_utf8_char, resolve_tab_input, set_selection, task_detail_lines, task_header, task_panel, task_panel_rect, wiz_schedule,
         complete_utf8_len, menu_hit, tab_menu,
     };
+    use crate::proto::{ScreenRow, ServerMsg};
     use ratatui::buffer::Buffer;
     use ratatui::widgets::Widget;
     use crossterm::event::{MouseButton, MouseEventKind};
@@ -2333,6 +2353,30 @@ mod tests {
         assert!(render_menu(true).contains("取消置顶"), "已置顶显取消");
         assert_eq!(menu_hit(9, 0, 5, 16, 3, 7), Some((9, 2)), "第三行该是 item 2");
         assert_eq!(menu_hit(9, 0, 5, 16, 3, 8), None, "第四行不在菜单里");
+    }
+
+    /// 选区高亮锚在屏幕坐标：内容被滚走/变化后必须消失，内容没动则保留。
+    #[test]
+    fn selection_clears_when_content_scrolls() {
+        let mut view = View::new();
+        view.side = 0;
+        let frame = |text: &str| ServerMsg::Screen {
+            cursor: [0, 0],
+            hide_cursor: false,
+            mouse: false,
+            rows: vec![ScreenRow::Plain(text.to_string())],
+        };
+        apply(&mut view, frame("hello world"));
+        set_selection(&mut view, (0, 0, 0, 4), 0);
+        assert!(view.selection.is_some());
+        assert!(!view.selection_text.is_empty(), "快照该非空");
+        // 同内容新帧（如别处 spinner 重绘）：高亮保留，不误杀。
+        apply(&mut view, frame("hello world"));
+        assert!(view.selection.is_some(), "内容没动高亮该保留");
+        // 内容被滚走：选区位文本变了 → 高亮清掉。
+        apply(&mut view, frame("world hello"));
+        assert!(view.selection.is_none(), "内容滚走后高亮该清");
+        assert!(view.selection_text.is_empty(), "快照一并清，不留脏状态");
     }
 
     #[test]
