@@ -800,7 +800,9 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                 let r = self.inject_pty(tab, &name);
                 if r == "fired:pty" { "fired:pty-deferred".to_string() } else { r }
             } else {
-                "missed:spawn-timeout".to_string()
+                // 带 argv[0]：超时多半是命令在 shell 里没解析到（PATH 坑）。
+                let a0 = self.tasks[i].spawn.as_deref().map(split_args).and_then(|v| v.first().cloned()).unwrap_or_default();
+                format!("missed:spawn-timeout:{a0}")
             };
             if r.starts_with("fired") {
                 self.tasks[i].last_fire_ms = Some(now);
@@ -966,6 +968,9 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
         if args.is_empty() {
             return ("missed:spawn-failed(empty)".into(), true);
         }
+        // 失败/超时 reason 带 argv[0]：最常见的坑是 PATH 里没有这个命令（shell 里
+        // command-not-found → hook 永不到 → 超时），排查时一眼看到是哪个命令没解析到。
+        let a0 = &args[0];
         let cmd = args.iter().map(|a| shell_arg(a)).collect::<Vec<_>>().join(" ") + "\n";
         let alive_shell = matches!(self.tabs.get(&tab_id), Some(t) if !t.state.contains("已退出"));
         let in_layout = self.layout.tabs.iter().any(|t| t.id == tab_id);
@@ -980,7 +985,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
         };
         let Some(id) = target else {
             self.log(&format!("task {name}: spawn 失败 [{argv}]"));
-            return ("missed:spawn-failed".into(), true);
+            return (format!("missed:spawn-failed:{a0}"), true);
         };
         if let Some(tab) = self.tabs.get_mut(&id) {
             let _ = tab.writer.write_all(cmd.as_bytes());
