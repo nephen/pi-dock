@@ -62,6 +62,8 @@ struct View {
     task_at: Option<String>,
     task_every: Option<u64>,
     task_err: String,
+    /// Enter/重复点选中行展开：消息全文与完整字段。
+    task_detail: bool,
 }
 
 impl View {
@@ -106,6 +108,7 @@ impl View {
             task_at: None,
             task_every: None,
             task_err: String::new(),
+            task_detail: false,
         }
     }
 }
@@ -271,6 +274,28 @@ fn on_mouse(
                             return Ok(());
                         }
                     }
+                    // 任务面板开着时优先吃面板内点击：行=选中，同行再点=切详情，面板外=关闭；
+                    // 不这样会漏到背后的卡片，一点就误切 tab。
+                    if view.task_panel && matches!(m.kind, MouseEventKind::Down(_)) {
+                        let (cols, rows) = term.size().map(|s| (s.width, s.height)).unwrap_or((80, 24));
+                        let rect = task_panel_rect(cols, rows, view);
+                        let inside = m.column >= rect.x && m.column < rect.x + rect.width && m.row >= rect.y && m.row < rect.y + rect.height;
+                        if !inside {
+                            view.task_panel = false;
+                            view.task_detail = false;
+                            view.task_wiz = 0;
+                        } else if m.row > rect.y {
+                            let idx = (m.row - rect.y - 1) as usize;
+                            if idx < view.tasks.len() {
+                                if view.task_sel == idx {
+                                    view.task_detail = !view.task_detail;
+                                } else {
+                                    view.task_sel = idx;
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
                     match m.kind {
                         MouseEventKind::Down(MouseButton::Right) if on_sidebar => {
                             if let Some(card) = card_at(view, m.row) {
@@ -303,6 +328,7 @@ fn on_mouse(
                                 // 摘要行：开任务面板（无任务也开，里面能建）。
                                 view.task_panel = true;
                                 view.task_wiz = 0;
+                                view.task_detail = false;
                                 view.task_buf.clear();
                                 send(sock, &ClientMsg::TaskList)?;
                             } else if let Some(card) = card_at(view, m.row) {
@@ -477,19 +503,29 @@ fn take_input(
                 0x1b | b'q' => {
                     view.task_panel = false;
                     view.task_err.clear();
+                    view.task_detail = false;
+                    view.task_wiz = 0;
                 }
-                b'j' => view.task_sel = (view.task_sel + 1).min(view.tasks.len().saturating_sub(1)),
-                b'k' => view.task_sel = view.task_sel.saturating_sub(1),
+                b'j' | b'k' => {
+                    view.task_sel = if byte == b'j' { (view.task_sel + 1).min(view.tasks.len().saturating_sub(1)) } else { view.task_sel.saturating_sub(1) };
+                }
+                b'\r' | b'\n' => view.task_detail = !view.task_detail,
+                b'r' => {
+                    if apply_action(sock, term, view, Action::Wire(ClientMsg::TaskList))? {
+                        return Ok(true);
+                    }
+                }
                 b'n' => {
                     view.task_wiz = 1;
+                    view.task_detail = false;
                     view.task_buf.clear();
                     view.task_err.clear();
                 }
-                b'd' | b'p' | b'\r' | b'\n' => {
-                    let wire = match byte {
-                        b'd' => view.tasks.get(view.task_sel).map(|t| ClientMsg::TaskRm { name: t.name.clone() }),
-                        b'p' => view.tasks.get(view.task_sel).map(|t| ClientMsg::TaskToggle { name: t.name.clone(), paused: !t.paused }),
-                        _ => Some(ClientMsg::TaskList),
+                b'd' | b'p' => {
+                    let wire = if byte == b'd' {
+                        view.tasks.get(view.task_sel).map(|t| ClientMsg::TaskRm { name: t.name.clone() })
+                    } else {
+                        view.tasks.get(view.task_sel).map(|t| ClientMsg::TaskToggle { name: t.name.clone(), paused: !t.paused })
                     };
                     if let Some(m) = wire {
                         if apply_action(sock, term, view, Action::Wire(m))? {
@@ -823,9 +859,11 @@ fn prefix_action(view: &mut View, byte: u8) -> Option<Action> {
             view.task_panel = !view.task_panel;
             if view.task_panel {
                 view.task_wiz = 0;
+                view.task_detail = false;
                 view.task_buf.clear();
                 return Some(Action::Wire(ClientMsg::TaskList));
             }
+            view.task_detail = false;
             None
         }
         b'p' => Some(Action::Wire(ClientMsg::Focus { id: neighbor(view, -1) })),
@@ -886,12 +924,40 @@ enum Action {
     Wire(ClientMsg),
 }
 
-/// 任务面板尺寸：高 = 标题1 + 任务行(至少占位1) + 分隔/提示/错误最多3 + 向导1；宽按屏。
+/// 选中任务的详情块：标题行 + 状态行 + 消息全文（按显示宽度回行）。
+/// rect 高度与面板渲染共用，两边不会算不一致。
+fn task_detail_lines(view: &View, width: usize) -> Vec<String> {
+    let Some(t) = view.tasks.get(view.task_sel) else { return Vec::new() };
+    let target = view.cards.iter().find(|c| c.id == t.tab).map(|c| display_name(&c.name).to_string()).unwrap_or_default();
+    let fired = t.last_fire_ms.map(crate::tasks::fmt_local).map(|s| format!("上次触发 {s}")).unwrap_or_else(|| "尚未触发".into());
+    let head = format!("  {}{}  →  tab #{}", t.name, if target.is_empty() { String::new() } else { format!(" ({target})") }, t.tab);
+    let meta = format!("  {} · {} · {fired} · 下次 {}{}", task_sched_text(t), t.when_idle, crate::tasks::fmt_local(t.next_ms), if t.last_result.is_empty() { String::new() } else { format!(" · 结果 {}", t.last_result) });
+    let mut out = vec![head, meta, "  消息:".into()];
+    let budget = width.saturating_sub(2).max(12);
+    let mut cur = String::from("  ");
+    let mut curw = 2usize;
+    for ch in t.message.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if curw + w > budget {
+            out.push(std::mem::take(&mut cur));
+            cur = String::from("  ");
+            curw = 2;
+        }
+        cur.push(ch);
+        curw += w;
+    }
+    if curw > 2 {
+        out.push(cur);
+    }
+    out
+}
+
 fn task_panel_rect(cols: u16, rows: u16, view: &View) -> Rect {
     let list_rows = view.tasks.len().max(1) as u16;
-    let mut h = 3 + list_rows + if view.task_wiz > 0 { 1 } else { 0 } + if view.task_err.is_empty() { 0 } else { 1 };
+    let w = (cols.saturating_sub(4)).min(72);
+    let detail = if view.task_detail { task_detail_lines(view, w as usize).len() as u16 } else { 0 };
+    let mut h = 3 + list_rows + detail + if view.task_wiz > 0 { 1 } else { 0 } + if view.task_err.is_empty() { 0 } else { 1 };
     h = h.min(rows.saturating_sub(2)).max(5);
-    let w = cols.saturating_sub(4).min(72);
     Rect::new(cols.saturating_sub(w) / 2, rows.saturating_sub(h) / 2, w, h)
 }
 
@@ -917,7 +983,7 @@ fn task_panel(view: &View, width: u16, height: u16) -> Paragraph<'static> {
     let text = Style::default().fg(Color::Rgb(205, 214, 244));
     let mut lines = vec![Line::from(vec![
         Span::styled(format!(" ⏱ 定时任务 {} ", view.tasks.len()), key),
-        Span::styled("j/k选 n建 d删 p停/启 r刷新 Esc关", dim),
+        Span::styled("j/k选 ⏎详情 n建 d删 p停 r刷新 Esc关", dim),
     ])
     .style(Style::default().bg(Color::Rgb(24, 26, 40)))];
     if view.tasks.is_empty() {
@@ -929,6 +995,13 @@ fn task_panel(view: &View, width: u16, height: u16) -> Paragraph<'static> {
         let line = format!("  {mark} {}  #{}  {}  下次 {}  {}{}", t.name, t.tab, task_sched_text(t), crate::tasks::fmt_local(t.next_ms), t.last_result, state);
         let style = if t.paused { dim } else { text };
         lines.push(Line::from(Span::styled(fit(&line, width as usize), style)).style(Style::default().bg(Color::Rgb(24, 26, 40))));
+    }
+    if view.task_detail {
+        let detail = task_detail_lines(view, width as usize);
+        for (i, dl) in detail.iter().enumerate() {
+            let style = if i == 0 { key } else { text };
+            lines.push(Line::from(Span::styled(fit(dl, width as usize), style)).style(Style::default().bg(Color::Rgb(24, 26, 40))));
+        }
     }
     if view.task_wiz > 0 {
         let wiz_text = String::from_utf8_lossy(&view.task_buf).into_owned();
@@ -1715,7 +1788,7 @@ fn help_panel(width: u16, height: u16) -> Paragraph<'static> {
         row("prefix+m", "鼠标全交给程序（pi 里要拖选时用）"),
         Line::from(Span::styled("", text)),
         Line::from(Span::styled(" 定时任务", group)),
-        row("prefix+t", "任务面板：n建 d删 p停 r刷 Esc关"),
+        row("prefix+t", "任务面板：n建 d删 p停 ⏎详情 r刷"),
         row("j / k", "面板内选择；新建向导里 Esc 退回上一步"),
     ];
     let inner_h = height.saturating_sub(2) as usize;
@@ -1780,7 +1853,7 @@ mod tests {
         copy_toast_rect, double_click_area, fit, is_double_click, memory_line, memory_text, shift_area, slice_row,
         mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast, render_help,
         sidebar, system_line, totals_line, word_range, Card, Paint, View,
-        clear_cells, pop_utf8_char, resolve_tab_input, task_panel, task_panel_rect, wiz_schedule,
+        clear_cells, pop_utf8_char, resolve_tab_input, task_detail_lines, task_panel, task_panel_rect, wiz_schedule,
         complete_utf8_len,
     };
     use ratatui::buffer::Buffer;
@@ -2077,6 +2150,41 @@ mod tests {
         buf.extend_from_slice(b"ab");
         pop_utf8_char(&mut buf);
         assert_eq!(buf, b"a");
+    }
+
+    /// 详情块：标题/元信息/消息全文回行；rect 高度跟着长。
+    #[test]
+    fn task_detail_block_shows_full_message() {
+        use crate::tasks::Task;
+        let mut view = View::new();
+        view.cards = vec![Card { id: 3, name: "letter-mp-ops".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: true }];
+        view.task_panel = true;
+        view.task_detail = true;
+        view.tasks = vec![Task {
+            name: "周复盘".into(),
+            tab: 3,
+            message: "把本周渠道数据拉一遍，按选题库格式写复盘要点并推送到微信，注意脱敏服务器信息".into(),
+            every_ms: None,
+            at: Some("21:00".into()),
+            when_idle: "skip".into(),
+            next_ms: 1,
+            last_fire_ms: Some(2),
+            last_result: "done".into(),
+            paused: false,
+        }];
+        let lines = task_detail_lines(&view, 60);
+        let joined = lines.join("\n");
+        assert!(joined.contains("周复盘") && joined.contains("(letter-mp-ops)"), "标题带目标: {joined}");
+        assert!(joined.contains("每天 21:00") && joined.contains("上次触发") && joined.contains("结果 done"), "元信息行: {joined}");
+        // 长消息必须被回行且一字不少
+        let msg_part: String = lines[3..].iter().map(|l| l.trim()).collect();
+        assert!(msg_part.contains("把本周渠道数据拉一遍") && msg_part.contains("注意脱敏服务器信息"), "消息全文: {msg_part}");
+        assert!(lines[3..].iter().all(|l| unicode_width::UnicodeWidthStr::width(l.as_str()) <= 60), "回行不超宽");
+        // rect 随详情长高
+        let r1 = task_panel_rect(80, 30, &view);
+        view.task_detail = false;
+        let r0 = task_panel_rect(80, 30, &view);
+        assert!(r1.height > r0.height, "详情要撑高面板 {:?} vs {:?}", r1.height, r0.height);
     }
 
     #[test]
