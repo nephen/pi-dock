@@ -485,6 +485,19 @@ fn take_input(
             return Ok(false);
         }
         if view.renaming {
+            // 残留鼠标序列（开改名那次点击的 Up 半截）不能当输入吃：首字节 0x1b 会被
+            // 当 Esc 瞬间取消改名——右键改名失效的根因。整段当鼠标事件消化掉。
+            if mouse_prefix(pending) {
+                if let Some(len) = complete_mouse(pending) {
+                    pending.drain(..len);
+                    continue;
+                }
+                if stall < 2 {
+                    return Ok(false);
+                }
+                pending.remove(0);
+                continue;
+            }
             // 按字节累积，Enter 时才转字符串：中文一个字的 3 字节不论怎么分批都丢不了。
             match pending.remove(0) {
                 0x1b => {
@@ -507,6 +520,18 @@ fn take_input(
         }
         if view.task_panel && overlay_takes_key(pending, stall) {
             if view.task_wiz > 0 {
+                // 同 renaming：鼠标残留序列整段消化，不让 0x1b 混进输入流。
+                if mouse_prefix(pending) {
+                    if let Some(len) = complete_mouse(pending) {
+                        pending.drain(..len);
+                        continue;
+                    }
+                    if stall < 2 {
+                        return Ok(false);
+                    }
+                    pending.remove(0);
+                    continue;
+                }
                 // 向导同 renaming：按字节累积，不靠时序。只认 Esc 撤整个向导。
                 match pending.remove(0) {
                     0x1b => {
