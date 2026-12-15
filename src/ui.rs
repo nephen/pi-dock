@@ -330,8 +330,9 @@ fn on_mouse(
                         }
                         MouseEventKind::Down(MouseButton::Left) if on_sidebar && !view.dragging => {
                             view.dragging = false;
-                            if m.row == 0 && m.column <= 1 {
-                                // 只有点到 × 本体才关侧栏：整行可点会误伤（用户反馈：没点 × 也被关）。
+                            if m.row == 0 && m.column + 3 >= side {
+                                // × 在顶栏右上角：只认右侧 2 格（× 本体 + 一格容错），
+                                // 左侧系统信息区不可点，更不会误关。
                                 view.sidebar_visible = false;
                                 send(sock, &ClientMsg::Sidebar { visible: false, width: view.sidebar_width })?;
                                 send_resize(sock, term, view)?;
@@ -1322,7 +1323,9 @@ fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
     let text_w = width.saturating_sub(1) as usize;
     let limit = height.saturating_sub(1) as usize;
     let mut lines = vec![
-        side_line(&format!("×  {}", system_line()), Style::default().fg(muted), text_w),
+        // × 靠右上角（用户反馈：放行首会破坏四行左缘对齐）：系统信息顶格开头，
+        // fit 补满后×贴在 │ 前；点击区同步挪到右上角（on_mouse 的 row==0 分支）。
+        side_line(&format!("{} ×", fit(&system_line(), text_w.saturating_sub(2))), Style::default().fg(muted), text_w),
         side_line(&totals_line(view), Style::default().fg(muted), text_w),
         // 任务独立一行（用户反馈：挤在会话行尾会被窄侧栏截掉）；点击此行开面板。
         side_line(&task_header(view), Style::default().fg(muted), text_w),
@@ -2096,8 +2099,11 @@ mod tests {
             })
             .collect();
         eprintln!("── 侧栏实际渲染 ──\n{}\n────────────────", lines.join("\n"));
-        assert!(lines[0].starts_with('×'), "第一行还得是关闭按钮: {:?}", lines[0]);
         assert!(lines[0].contains('G') && lines[0].contains('⌁'), "第一行该有内存和负载: {:?}", lines[0]);
+        // × 在右上角：系统信息之后、紧贴 │。
+        let l0 = lines[0].trim_end_matches('│').trim_end();
+        assert!(l0.ends_with('×'), "× 该在行尾右上角: {:?}", lines[0]);
+        assert!(!lines[0].starts_with('×'), "行首不再放 ×，四行左缘对齐: {:?}", lines[0]);
         assert!(lines[1].starts_with("会话 1/2"), "第二行该是汇总、汉字顶格开头: {:?}", lines[1]);
         assert!(!lines[1].contains("任务"), "会话行不再拼任务: {:?}", lines[1]);
         assert!(lines[2].starts_with("任务 2 · 下次 09:00"), "第三行独立任务行、汉字开头与会话行同格: {:?}", lines[2]);
