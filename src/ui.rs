@@ -221,6 +221,13 @@ pub fn run(mut sock: std::os::unix::net::UnixStream, screen: String) -> Result<(
             }
         }
         term.draw(|f| draw(f, &mut view)).ok();
+        // draw 里永远报了光标位置（给 IME 当 caret）；pane 程序要隐藏时这里补 Hide，
+        // 本地输入态（向导/改名）保持可见。顺序：先 Hide 再写鼠标序列一起 flush。
+        if view.hide_cursor && view.task_wiz == 0 && !view.renaming {
+            use crossterm::cursor::Hide;
+            use crossterm::QueueableCommand;
+            let _ = term.backend_mut().queue(Hide);
+        }
         let motion = if view.menu.is_some() { "\x1b[?1003h" } else { "" };
         let _ = write!(term.backend_mut(), "\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h{motion}");
         let _ = term.backend_mut().flush();
@@ -1313,7 +1320,29 @@ fn draw(f: &mut ratatui::Frame, view: &mut View) {
             rect,
         );
     }
-    if !view.hide_cursor && !view.rows.is_empty() && !view.help {
+    // 光标位置与可见性解耦：IME 候选窗位置取自终端 caret，隐藏光标又不报位置时
+    // Windows IME 回退 (0,0)，候选窗跳左上角（用户截图实锤）。所以这里永远报位置，
+    // 可见性由主循环在 draw 后按 pane 意图补 Hide；两个本地输入态（向导/改名）
+    // 把 caret 放到输入行尾并显示——用户正在打字。
+    if view.task_wiz > 0 {
+        let rect = task_panel_rect(area.width, area.height, view);
+        let detail = if view.task_detail { task_detail_lines(view, rect.width as usize).len() as u16 } else { 0 };
+        let confirm = u16::from(view.task_confirm_del);
+        let wiz_row = rect.y + 1 + view.tasks.len().max(1) as u16 + detail + confirm;
+        let buf = String::from_utf8_lossy(&view.task_buf).into_owned();
+        let col = rect.x + 2 + unicode_width::UnicodeWidthStr::width(wiz_prompt(view.task_wiz)) as u16 + 1 + unicode_width::UnicodeWidthStr::width(buf.as_str()) as u16;
+        f.set_cursor_position((col.min(area.width.saturating_sub(1)), wiz_row.min(area.height.saturating_sub(1))));
+    } else if view.renaming {
+        // 改名行在侧栏卡片块之后：行号算法与 sidebar() 渲染同步。
+        let limit = area.height.saturating_sub(1) as usize;
+        let visible = (limit.saturating_sub(HEADER_ROWS) / CARD_ROWS).min(view.cards.len().saturating_sub(view.scroll as usize));
+        let row = (HEADER_ROWS + visible * CARD_ROWS) as u16;
+        if row < area.height.saturating_sub(1) {
+            let buf = String::from_utf8_lossy(&view.rename_buf).into_owned();
+            let col = 6 + unicode_width::UnicodeWidthStr::width(buf.as_str()) as u16;
+            f.set_cursor_position((col.min(area.width.saturating_sub(1)), row));
+        }
+    } else if !view.rows.is_empty() && !view.help {
         let x = pane.x + view.cursor[0].min(pane.width.saturating_sub(1));
         let y = pane.y + view.cursor[1].min(pane.height.saturating_sub(1));
         f.set_cursor_position((x, y));
