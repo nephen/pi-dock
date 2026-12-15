@@ -53,6 +53,9 @@ pub struct Tab {
     /// 上次的最后一条用户消息，未启动的 tab 也能在侧栏认出自己是谁。
     #[serde(default)]
     pub last_summary: String,
+    /// 置顶：侧栏排序永远在前，卡片带 ★ 标识。旧 layout.json 无此字段默认 false。
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 impl Layout {
@@ -82,6 +85,7 @@ impl Layout {
             last_seq: 0,
             last_state: String::new(),
             last_summary: String::new(),
+            pinned: false,
         });
         self.focused = id;
         id

@@ -1241,6 +1241,17 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                     }
                 }
             }
+            ClientMsg::Pin { id } => {
+                // toggle：菜单/快捷键两处入口都不带当前态，翻转放 daemon 侧才不会双客户端打架。
+                if let Some(tab) = self.layout.tabs.iter_mut().find(|t| t.id == id) {
+                    tab.pinned = !tab.pinned;
+                }
+                self.dirty_layout = true;
+                let on = self.layout.tabs.iter().find(|t| t.id == id).map(|t| t.pinned);
+                if let Some(on) = on {
+                    self.log(&format!("tab #{id} 置顶={on}"));
+                }
+            }
             ClientMsg::Sidebar { visible, width } => {
                 // 写这台屏幕自己的配置，不再动全局：单 daemon 多屏幕时一台改侧栏
                 // 不该带着另一台一起变。全局字段只作为没设过时的默认值。
@@ -1505,6 +1516,12 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
         let now = SystemTime::now();
         let mut ids = self.order.clone();
         ids.sort_by(|a, b| {
+            // 置顶永远排前；同组内再按活跃度（mtime 新在前）。
+            let pinned = |id: u64| self.layout.tabs.iter().find(|t| t.id == id).map(|t| t.pinned).unwrap_or(false);
+            let by_pin = pinned(*b).cmp(&pinned(*a));
+            if by_pin != std::cmp::Ordering::Equal {
+                return by_pin;
+            }
             let stamp = |id: u64| self.tabs.get(&id).and_then(|tab| tab.mtime);
             match (stamp(*a), stamp(*b)) {
                 (Some(a), Some(b)) => b.cmp(&a),
@@ -1541,6 +1558,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                         summary,
                         memory_mb: 0,
                         bot: false,
+                        pinned: meta.pinned,
                     });
                 };
                 let pinned = bot_name(&tab.summary.cwd);
@@ -1561,6 +1579,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                     summary,
                     memory_mb: rss_of_tree(tab.pid) / 1024,
                     bot: pinned.is_some(),
+                    pinned: meta.pinned,
                 })
             })
             .collect()
@@ -1712,6 +1731,7 @@ mod tests {
             last_seq: 0,
             last_state: String::new(),
             last_summary: String::new(),
+            pinned: false,
         };
         assert!(!hook_owns_session(&meta)); // 还没上报：继续扫
         meta.last_seq = 100;

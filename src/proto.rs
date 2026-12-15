@@ -25,6 +25,9 @@ pub struct Card {
     /// 与显示名独立：手动改名后仍认得出是 bot。旧 daemon 不发此字段，默认 false。
     #[serde(default)]
     pub bot: bool,
+    /// 置顶标记（★）；旧 daemon 不发，默认 false。
+    #[serde(default)]
+    pub pinned: bool,
     pub name: String,
     pub state: String,
     pub model: String,
@@ -55,6 +58,8 @@ pub enum ClientMsg {
     New { args: String },
     Close,
     Rename { name: String },
+    /// 置顶/取消置顶（toggle）：侧栏排序置顶优先，卡片带 ★。
+    Pin { id: u64 },
     Sidebar { visible: bool, width: u16 },
     Detach,
     Stop,

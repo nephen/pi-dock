@@ -269,11 +269,17 @@ fn on_mouse(
                         view.menu = None;
                         if let Some((id, item)) = hit {
                             send(sock, &ClientMsg::Focus { id })?;
-                            if item == 0 {
-                                view.renaming = true;
-                                view.rename_buf.clear();
-                            } else {
-                                send(sock, &ClientMsg::Close)?;
+                            match item {
+                                0 => {
+                                    view.renaming = true;
+                                    view.rename_buf.clear();
+                                }
+                                1 => {
+                                    send(sock, &ClientMsg::Pin { id })?;
+                                }
+                                _ => {
+                                    send(sock, &ClientMsg::Close)?;
+                                }
                             }
                             return Ok(());
                         }
@@ -308,7 +314,7 @@ fn on_mouse(
                                     let rows = term.size().map(|s| s.height).unwrap_or(24);
                                 view.menu_hover = 0;
                                 let width = side.saturating_sub(1).clamp(8, 24);
-                                view.menu = Some((card, 0, m.row.min(rows.saturating_sub(2)), width));
+                                view.menu = Some((card, 0, m.row.min(rows.saturating_sub(3)), width));
                             } else {
                                 view.menu = None;
                             }
@@ -898,6 +904,14 @@ fn prefix_action(view: &mut View, byte: u8) -> Option<Action> {
             view.rename_buf.clear();
             None
         }
+        b'P' => {
+            // 置顶/取消置顶当前 tab（toggle 在 daemon 侧，双客户端不打架）。
+            if view.focused > 0 {
+                Some(Action::Wire(ClientMsg::Pin { id: view.focused }))
+            } else {
+                None
+            }
+        }
         b'm' => {
             view.mouse_passthrough = !view.mouse_passthrough;
             None
@@ -1076,12 +1090,14 @@ fn menu_hit(id: u64, x: u16, y: u16, width: u16, column: u16, row: u16) -> Optio
         Some((id, 0))
     } else if row == y + 1 {
         Some((id, 1))
+    } else if row == y + 2 {
+        Some((id, 2))
     } else {
         None
     }
 }
 
-fn tab_menu(hover: u8, width: u16) -> Paragraph<'static> {
+fn tab_menu(hover: u8, width: u16, pinned: bool) -> Paragraph<'static> {
     let row = |label: &str, on: bool| {
         let style = if on {
             Style::default().fg(Color::Rgb(20, 24, 36)).bg(Color::Rgb(130, 170, 230))
@@ -1090,7 +1106,8 @@ fn tab_menu(hover: u8, width: u16) -> Paragraph<'static> {
         };
         Line::from(Span::styled(fit(&format!(" {label}"), width as usize), style))
     };
-    Paragraph::new(vec![row("重命名", hover == 0), row("关闭", hover == 1)])
+    let pin_label = if pinned { "取消置顶" } else { "★ 置顶" };
+    Paragraph::new(vec![row("重命名", hover == 0), row(pin_label, hover == 1), row("关闭", hover == 2)])
 }
 
 fn card_at(view: &View, row: u16) -> Option<u64> {
@@ -1119,8 +1136,8 @@ mod card_tests {
     fn click_row_maps_to_card() {
         let mut view = View::new();
         view.cards = vec![
-            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false },
-            Card { id: 5, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false },
+            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
+            Card { id: 5, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
         ];
         // 头两行是系统状态，卡片从第 2 行开始，每张 5 行。
         assert_eq!(card_at(&view, 0), None);
@@ -1262,10 +1279,11 @@ fn draw(f: &mut ratatui::Frame, view: &mut View) {
         clear_cells(f.buffer_mut(), rect);
         f.render_widget(task_panel(view, rect.width, rect.height), rect);
     }
-    if let Some((_, x, y, width)) = view.menu {
-        let rect = Rect::new(x, y, width.min(area.width.saturating_sub(x)), 2.min(area.height.saturating_sub(y)));
+    if let Some((menu_id, x, y, width)) = view.menu {
+        let rect = Rect::new(x, y, width.min(area.width.saturating_sub(x)), 3.min(area.height.saturating_sub(y)));
+        let pinned = view.cards.iter().find(|c| c.id == menu_id).map(|c| c.pinned).unwrap_or(false);
         clear_cells(f.buffer_mut(), rect);
-        f.render_widget(tab_menu(view.menu_hover, rect.width), rect);
+        f.render_widget(tab_menu(view.menu_hover, rect.width, pinned), rect);
     }
     if !view.status.is_empty() && view.status_at.is_some_and(|at| at.elapsed() < COPY_TOAST_SECS) {
         // 基准是 pane 内容区，不是整个终端：herdr 用的是 layout.pane_surface，
@@ -1317,7 +1335,8 @@ fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
         };
         let sub = if on { Style::default().fg(Color::Black).bg(Color::White) } else { Style::default().fg(muted) };
         let marker = if card.bot { "🤖 " } else { "" };
-        lines.push(side_line(&format!("{} {}{}", icon(&card.state), marker, display_name(&card.name)), title, text_w));
+        let pin = if card.pinned { "★ " } else { "" };
+        lines.push(side_line(&format!("{pin}{} {}{}", icon(&card.state), marker, display_name(&card.name)), title, text_w));
         let mid = match (card.model.is_empty(), card.activity.as_str()) {
             (true, "" | "—") => String::new(),
             (true, activity) => activity.to_string(),
@@ -1749,6 +1768,8 @@ fn prefix_bar() -> Paragraph<'static> {
         Span::styled(" 定时任务  ", text),
         Span::styled(",", key),
         Span::styled(" 改名  ", text),
+        Span::styled("P", key),
+        Span::styled(" 置顶  ", text),
         Span::styled("d", key),
         Span::styled(" 离开  ", text),
         Span::styled("?", key),
@@ -1764,7 +1785,7 @@ fn render_help(f: &mut ratatui::Frame, rect: Rect) {
 
 fn help_rect(cols: u16, rows: u16) -> Rect {
     let w = cols.min(78).max(40).min(cols);
-    let h = 24.min(rows);
+    let h = 25.min(rows);
     Rect::new(cols.saturating_sub(w) / 2, rows.saturating_sub(h) / 2, w, h)
 }
 
@@ -1811,6 +1832,7 @@ fn help_panel(width: u16, height: u16) -> Paragraph<'static> {
         row("prefix+n / p", "下一个 / 上一个"),
         row("prefix+1..9", "切到第几个"),
         row("prefix+," , "改名"),
+        row("prefix+P", "置顶/取消置顶（置顶排最前、带 ★）"),
         row("prefix+d", "离开，会话继续跑"),
         row("prefix+?", "本页"),
         Line::from(Span::styled("", text)),
@@ -1887,7 +1909,7 @@ mod tests {
         mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast, render_help,
         sidebar, system_line, totals_line, word_range, Card, Paint, View,
         clear_cells, pop_utf8_char, resolve_tab_input, task_detail_lines, task_panel, task_panel_rect, wiz_schedule,
-        complete_utf8_len,
+        complete_utf8_len, menu_hit, tab_menu,
     };
     use ratatui::buffer::Buffer;
     use ratatui::widgets::Widget;
@@ -2022,9 +2044,9 @@ mod tests {
     fn sidebar_renders_header_then_five_row_cards() {
         let mut view = View::new();
         view.cards = vec![
-            Card { id: 1, name: "重写 herdr".into(), state: "working".into(), model: "grok-4.7".into(), activity: "刚刚".into(), summary: "标签排版不好看".into(), memory_mb: 312, bot: false },
+            Card { id: 1, name: "重写 herdr".into(), state: "working".into(), model: "grok-4.7".into(), activity: "刚刚".into(), summary: "标签排版不好看".into(), memory_mb: 312, bot: false, pinned: false },
             // 未启动的 tab：daemon 给的 activity 是 "—"，"未启动"只出现在内存行一次。
-            Card { id: 2, name: "千岛".into(), state: "未启动".into(), model: String::new(), activity: "—".into(), summary: "上次说到第 2 句".into(), memory_mb: 0, bot: false },
+            Card { id: 2, name: "千岛".into(), state: "未启动".into(), model: String::new(), activity: "—".into(), summary: "上次说到第 2 句".into(), memory_mb: 0, bot: false, pinned: false },
         ];
         view.focused = 1;
         let area = Rect::new(0, 0, 32, 14);
@@ -2065,8 +2087,8 @@ mod tests {
     fn bot_card_gets_a_marker_without_breaking_the_rail() {
         let mut view = View::new();
         view.cards = vec![
-            Card { id: 1, name: "pi-dock-dev".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: true },
-            Card { id: 2, name: "千岛".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false },
+            Card { id: 1, name: "pi-dock-dev".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: true, pinned: false },
+            Card { id: 2, name: "千岛".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
         ];
         view.focused = 1;
         let area = Rect::new(0, 0, 24, 14);
@@ -2091,7 +2113,7 @@ mod tests {
     #[test]
     fn totals_line_appends_task_summary_without_breaking_header() {
         let mut view = View::new();
-        view.cards = vec![Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false }];
+        view.cards = vec![Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false }];
         // 无任务：摘要空，第二行不含"任务"。
         assert!(!totals_line(&view).contains("任务"));
         view.task_summary = "任务 2 · 下次 09:00".into();
@@ -2105,8 +2127,8 @@ mod tests {
     fn wizard_parsers() {
         let mut view = View::new();
         view.cards = vec![
-            Card { id: 3, name: "letter-mp-ops".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: true },
-            Card { id: 8, name: "独立站迁移方案".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false },
+            Card { id: 3, name: "letter-mp-ops".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: true, pinned: false },
+            Card { id: 8, name: "独立站迁移方案".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
         ];
         assert_eq!(resolve_tab_input(&view, "3"), Ok(3));
         assert_eq!(resolve_tab_input(&view, "letter-mp-ops"), Ok(3), "bot 钉名即目标");
@@ -2190,7 +2212,7 @@ mod tests {
     fn task_detail_block_shows_full_message() {
         use crate::tasks::Task;
         let mut view = View::new();
-        view.cards = vec![Card { id: 3, name: "letter-mp-ops".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: true }];
+        view.cards = vec![Card { id: 3, name: "letter-mp-ops".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: true, pinned: false }];
         view.task_panel = true;
         view.task_detail = true;
         view.tasks = vec![Task {
@@ -2222,6 +2244,55 @@ mod tests {
         assert!(r1.height > r0.height, "详情要撑高面板 {:?} vs {:?}", r1.height, r0.height);
     }
 
+    /// 置顶卡：名字行带 ★，普通卡不带；菜单第三行是置顶/取消置顶。
+    #[test]
+    fn pinned_card_gets_star_and_menu_has_pin_row() {
+        let mut view = View::new();
+        view.cards = vec![
+            Card { id: 1, name: "重要会话".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: true },
+            Card { id: 2, name: "普通".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
+        ];
+        view.focused = 1;
+        let area = Rect::new(0, 0, 24, 14);
+        let mut buf = Buffer::empty(area);
+        sidebar(&view, 24, 14).render(area, &mut buf);
+        let row = |r: u16| {
+            let mut s = String::new();
+            let mut col = 0u16;
+            while col < 24 {
+                let sym = buf[(col, r)].symbol();
+                col += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                s.push_str(sym);
+            }
+            s
+        };
+        assert!(row(2).contains('★') && row(2).contains("重要会话"), "置顶卡该带 ★: {:?}", row(2));
+        assert!(!row(7).contains('★'), "普通卡不带 ★: {:?}", row(7));
+        // 菜单：未置顶显"★ 置顶"，已置顶显"取消置顶"；第三行命中 item 2。
+        let render_menu = |pinned: bool| -> String {
+            let mut b = Buffer::empty(Rect::new(0, 0, 16, 3));
+            tab_menu(1, 16, pinned).render(Rect::new(0, 0, 16, 3), &mut b);
+            (0..3)
+                .map(|r| {
+                    let mut s = String::new();
+                    let mut col = 0u16;
+                    while col < 16 {
+                        let sym = b[(col, r)].symbol();
+                        col += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                        s.push_str(sym);
+                    }
+                    s
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let m = render_menu(false);
+        assert!(m.contains("重命名") && m.contains("★ 置顶") && m.contains("关闭"), "菜单三行: {m:?}");
+        assert!(render_menu(true).contains("取消置顶"), "已置顶显取消");
+        assert_eq!(menu_hit(9, 0, 5, 16, 3, 7), Some((9, 2)), "第三行该是 item 2");
+        assert_eq!(menu_hit(9, 0, 5, 16, 3, 8), None, "第四行不在菜单里");
+    }
+
     #[test]
     fn memory_line_and_totals_format_stably() {
         assert_eq!(memory_line(0, false), "  ◌ 未启动");
@@ -2233,8 +2304,8 @@ mod tests {
         assert_eq!(memory_text(2048), " 2.0G");
         let mut view = View::new();
         view.cards = vec![
-            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 300, bot: false },
-            Card { id: 2, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false },
+            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 300, bot: false, pinned: false },
+            Card { id: 2, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
         ];
         assert_eq!(totals_line(&view), "  会话 1/2  300M");
         // 顶部系统状态在 Linux 上必须真读得到数，不能是空串。
