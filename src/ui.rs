@@ -851,6 +851,7 @@ fn wiz_advance(
                 view.task_every,
                 view.task_at.as_deref(),
                 "skip",
+                None,
                 crate::tasks::now_ms(),
             )?;
             view.task_wiz = 0;
@@ -2128,8 +2129,8 @@ mod tests {
         let mut view = View::new();
         view.task_panel = true;
         view.tasks = vec![
-            Task { name: "早会".into(), tab: 3, message: "m".into(), every_ms: None, at: Some("09:00".into()), when_idle: "skip".into(), next_ms: 1, last_fire_ms: None, last_result: "done".into(), paused: false },
-            Task { name: "巡检".into(), tab: 8, message: "m".into(), every_ms: Some(1_800_000), at: None, when_idle: "skip".into(), next_ms: 2, last_fire_ms: None, last_result: "skipped:busy".into(), paused: true },
+            Task { name: "早会".into(), tab: 3, message: "m".into(), every_ms: None, at: Some("09:00".into()), when_idle: "skip".into(), spawn: None, next_ms: 1, last_fire_ms: None, last_result: "done".into(), paused: false, spawn_wait: None },
+            Task { name: "巡检".into(), tab: 8, message: "m".into(), every_ms: Some(1_800_000), at: None, when_idle: "skip".into(), spawn: None, next_ms: 2, last_fire_ms: None, last_result: "skipped:busy".into(), paused: true, spawn_wait: None },
         ];
         view.task_sel = 1;
         view.task_wiz = 3;
@@ -2199,10 +2200,12 @@ mod tests {
             every_ms: None,
             at: Some("21:00".into()),
             when_idle: "skip".into(),
+            spawn: None,
             next_ms: 1,
             last_fire_ms: Some(2),
             last_result: "done".into(),
             paused: false,
+            spawn_wait: None,
         }];
         let lines = task_detail_lines(&view, 60);
         let joined = lines.join("\n");

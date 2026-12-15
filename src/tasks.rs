@@ -27,6 +27,10 @@ pub struct Task {
     /// "skip"（默认）| "queue"
     #[serde(default)]
     pub when_idle: String,
+    /// 离线唤醒：目标 tab 不在时按这段 argv 拉新 tab（如 "pi --bot pibot-dev"）。
+    /// 协议零语义：daemon 只懂 argv，不懂 bot；无 spawn 的任务行为不变。
+    #[serde(default)]
+    pub spawn: Option<String>,
     /// 下次触发（epoch 毫秒）。
     pub next_ms: u64,
     #[serde(default)]
@@ -36,6 +40,10 @@ pub struct Task {
     pub last_result: String,
     #[serde(default)]
     pub paused: bool,
+    /// 已 spawn、等新 pane 的 hook_hello（内存态，不落盘：daemon 重启后 tab
+    /// 要么活着照常 fire，要么没了下次再 spawn）。
+    #[serde(skip)]
+    pub spawn_wait: Option<std::time::Instant>,
 }
 
 pub fn now_ms() -> u64 {
@@ -105,7 +113,7 @@ pub fn next_daily(h: u32, m: u32, from_ms: u64) -> Option<u64> {
 }
 
 /// 校验 spec 并生成可入库的 Task。at 非法、every 过短、双空日程都在这里拦下。
-pub fn new_task(name: &str, tab: u64, message: &str, every_ms: Option<u64>, at: Option<&str>, when_idle: &str, now: u64) -> Result<Task, String> {
+pub fn new_task(name: &str, tab: u64, message: &str, every_ms: Option<u64>, at: Option<&str>, when_idle: &str, spawn: Option<&str>, now: u64) -> Result<Task, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("任务名不能为空".into());
@@ -134,6 +142,10 @@ pub fn new_task(name: &str, tab: u64, message: &str, every_ms: Option<u64>, at: 
         (None, Some(e)) => return Err(format!("every 至少 {EVERY_MIN_MS} ms，收到 {e}")),
         (None, None) => return Err("every/at 至少给一个".into()),
     };
+    let spawn_s = spawn.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if spawn.map(|s| s.trim().is_empty()) == Some(true) {
+        return Err("spawn 模板不能是空串".into());
+    }
     Ok(Task {
         name: name.to_string(),
         tab,
@@ -141,10 +153,12 @@ pub fn new_task(name: &str, tab: u64, message: &str, every_ms: Option<u64>, at: 
         every_ms,
         at: at_s,
         when_idle: wi.to_string(),
+        spawn: spawn_s,
         next_ms,
         last_fire_ms: None,
         last_result: String::new(),
         paused: false,
+        spawn_wait: None,
     })
 }
 
@@ -237,18 +251,22 @@ mod tests {
     #[test]
     fn new_task_validation_and_schedule() {
         let now = 1_700_000_000_000;
-        let ok = new_task("morning", 3, "做晨报", Some(3_600_000), None, "", now).unwrap();
+        let ok = new_task("morning", 3, "做晨报", Some(3_600_000), None, "", None, now).unwrap();
         assert_eq!(ok.next_ms, now + 3_600_000);
         assert_eq!(ok.when_idle, "skip", "缺省 skip");
-        assert!(new_task("morning", 3, "x", Some(1000), None, "", now).is_err(), "every 下限");
-        assert!(new_task("morning", 3, "x", None, None, "", now).is_err(), "双空日程");
-        assert!(new_task("bad name", 3, "x", Some(6_000), None, "", now).is_err(), "名字带空格破坏文本头");
+        assert!(new_task("morning", 3, "x", Some(1000), None, "", None, now).is_err(), "every 下限");
+        assert!(new_task("morning", 3, "x", None, None, "", None, now).is_err(), "双空日程");
+        assert!(new_task("bad name", 3, "x", Some(6_000), None, "", None, now).is_err(), "名字带空格破坏文本头");
         // at 合法时能建出来：
-        assert!(new_task("ok", 3, "x", None, Some("09:00"), "queue", now).is_ok());
+        assert!(new_task("ok", 3, "x", None, Some("09:00"), "queue", None, now).is_ok());
+        // spawn 模板：存下、空串拒收
+        let with_spawn = new_task("tidy", 3, "x", None, Some("03:22"), "queue", Some(" pi --bot foo "), now).unwrap();
+        assert_eq!(with_spawn.spawn.as_deref(), Some("pi --bot foo"), "spawn 该 trim 后存下");
+        assert!(new_task("tidy", 3, "x", None, Some("03:22"), "", Some("   "), now).is_err(), "空串 spawn 该拒");
         // at 合法时 next 必须算得出来（此时区机器上）；非法格式必须报错：
-        assert!(new_task("ok", 3, "x", None, Some("99:99"), "", now).is_err());
+        assert!(new_task("ok", 3, "x", None, Some("99:99"), "", None, now).is_err());
         let long = "字".repeat(MESSAGE_MAX + 1);
-        assert!(new_task("ok", 3, &long, Some(6_000), None, "", now).is_err());
+        assert!(new_task("ok", 3, &long, Some(6_000), None, "", None, now).is_err());
     }
 
     #[test]
@@ -260,10 +278,12 @@ mod tests {
             every_ms: Some(60_000),
             at: Some("09:00".into()),
             when_idle: "skip".into(),
+            spawn: None,
             next_ms: 0,
             last_fire_ms: None,
             last_result: String::new(),
             paused: false,
+            spawn_wait: None,
         };
         let now = now_ms();
         reschedule(&mut t, now);
@@ -284,7 +304,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pd-tasks-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let t = new_task("morning", 3, "做晨报", Some(3_600_000), None, "queue", 1_700_000_000_000).unwrap();
+        let t = new_task("morning", 3, "做晨报", Some(3_600_000), None, "queue", None, 1_700_000_000_000).unwrap();
         save(&dir, &[t.clone()]).unwrap();
         assert_eq!(load(&dir), vec![t]);
         // 坏文件：改名保留，不静默清空。

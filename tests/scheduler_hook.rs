@@ -191,6 +191,74 @@ fn stale_done_is_ignored() {
 }
 
 #[test]
+fn spawn_wakes_a_dead_target_and_defers_until_hello() {
+    // 离线唤醒全链：目标 tab 已删 → fire 时按 spawn 拉新 pane（spawning，不暂停）
+    // → 新 pane 的 hook hello 到达 → 立即补发 task_fire → ack/done 正常对账。
+    let d = daemon_with_shell("spawnwake", &[("PI_DOCK_SPAWN_WAIT_MS", "20000")]);
+    // tasks.json 在启动时 load、退出时 save：先 stop 再写，否则会被旧 daemon 的空表覆盖。
+    let mut s = d.connect();
+    s.write_all(b"{\"op\":\"stop\"}\n").unwrap();
+    drop(s);
+    std::thread::sleep(Duration::from_millis(800));
+    // 预置一个指向不存在 tab=77、带 spawn 的已到期任务（spawn 目标用 /bin/sh，隔离环境里没有真 pi）。
+    let past = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        - 1_000;
+    std::fs::write(
+        d.dir.join("tasks.json"),
+        format!("[{{\"name\":\"tidy-x\",\"tab\":77,\"message\":\"整理记忆\",\"every_ms\":60000,\"at\":null,\"when_idle\":\"queue\",\"spawn\":\"/bin/sh\",\"next_ms\":{past},\"last_fire_ms\":null,\"last_result\":\"\",\"paused\":false}}]"),
+    ).unwrap();
+    let d = Daemon::spawn_env(d.dir.clone(), &[("PI_DOCK_SPAWN_WAIT_MS", "20000")]);
+
+    // 等 tick 处理到期任务：应转 spawning，tab 回写成新 id（非 77）。
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut list = Value::Null;
+    loop {
+        list = rpc(&d, "{\"op\":\"task_list\"}");
+        let r = list["tasks"][0]["last_result"].as_str().unwrap_or("");
+        if r == "spawning" || r.starts_with("fired") || r.starts_with("missed") {
+            break;
+        }
+        assert!(Instant::now() < end, "该转 spawning，停在 {r}");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert_eq!(list["tasks"][0]["last_result"], "spawning", "带 spawn 的死了目标该拉起而非 missed: {list}");
+    assert_eq!(list["tasks"][0]["paused"], false, "离线唤醒不该暂停");
+    let new_tab = list["tasks"][0]["tab"].as_u64().unwrap();
+    assert_ne!(new_tab, 77, "tab 归属该回写成新拉起的 id");
+
+    // 新 pane 的假 hook 发 hello → 任务 next_ms 置 0，下轮 tick 补发 task_fire。
+    let mut hook_sock = UnixStream::connect(d.dir.join("pi-dock.sock")).expect("hook 连");
+    hook_sock
+        .write_all(format!("{{\"method\":\"pi_dock.hook_hello\",\"params\":{{\"pane_id\":\"tab-{new_tab}\"}}}}\n").as_bytes())
+        .unwrap();
+    let mut hook = BufReader::new(hook_sock.try_clone().unwrap());
+    let fire = loop {
+        let v = next_line(&mut hook, Duration::from_secs(10)).expect("hello 后该补发 task_fire");
+        if v["method"] == "pi_dock.task_fire" {
+            break v;
+        }
+    };
+    assert_eq!(fire["params"]["task"], "tidy-x");
+    assert_eq!(fire["params"]["message"], "整理记忆", "deferred 补发的必须是原消息");
+    let seq = fire["params"]["seq"].as_u64().unwrap();
+    hook_sock
+        .write_all(format!("{{\"method\":\"pi_dock.task_ack\",\"params\":{{\"pane_id\":\"tab-{new_tab}\",\"task\":\"tidy-x\",\"seq\":{seq},\"state\":\"accepted\"}}}}\n").as_bytes())
+        .unwrap();
+    let end2 = Instant::now() + Duration::from_secs(5);
+    loop {
+        let l = rpc(&d, "{\"op\":\"task_list\"}");
+        if l["tasks"][0]["last_result"] == "fired:hook" {
+            break;
+        }
+        assert!(Instant::now() < end2, "补发后该 fired:hook: {}", l["tasks"][0]["last_result"]);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
 fn hook_silence_falls_back_to_pty() {
     // 超时调短：hook 收了 fire 但不回执 → 1s 后降级 PTY 并摘掉坏 hook。
     let d = daemon_with_shell("fallback", &[("PI_DOCK_HOOK_FIRE_TIMEOUT_MS", "1000")]);

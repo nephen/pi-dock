@@ -126,6 +126,8 @@ struct World {
     fire_timeout: Duration,
     /// {"op":"events"} 订阅者：(连接 id, 写端, 任务名过滤，空=全部)。
     event_clients: Vec<(u64, UnixStream, Vec<String>)>,
+    /// spawn 唤醒后等 hook_hello 的窗口；超时退 (a) PTY 或记 missed:spawn-timeout。
+    spawn_wait_timeout: Duration,
     exit: bool,
     /// 交接成功时主 socket 文件已经属于新 daemon，旧的退出不能删它。
     keep_socket: bool,
@@ -184,6 +186,9 @@ pub fn run_server_at(dir: &Path, start: Start) -> Result<(), String> {
             std::env::var("PI_DOCK_HOOK_FIRE_TIMEOUT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(15_000),
         ),
         event_clients: Vec::new(),
+        spawn_wait_timeout: Duration::from_millis(
+            std::env::var("PI_DOCK_SPAWN_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(120_000),
+        ),
         exit: false,
         keep_socket: false,
         next_client: 1,
@@ -782,6 +787,32 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
         let now = tasks::now_ms();
         // acked 条目等 done 对账；done 丢了就成僵尸——15min TTL 回收。
         self.pending.retain(|p| !p.acked || p.deadline.elapsed() < Duration::from_secs(900));
+        // 离线唤醒超时：hello 迟迟不来（spawn 命令错了/pi 起不来）——pane 活着就退一次
+        // (a) PTY 注入兜底，pane 也没了记 missed；两者都不暂停（下个周期再试，夜间任务的语义）。
+        let spawn_expired: Vec<usize> = (0..self.tasks.len())
+            .filter(|&i| self.tasks[i].spawn_wait.is_some_and(|w| w.elapsed() >= self.spawn_wait_timeout))
+            .collect();
+        for i in spawn_expired {
+            self.tasks[i].spawn_wait = None;
+            let (tab, name) = (self.tasks[i].tab, self.tasks[i].name.clone());
+            let alive = matches!(self.tabs.get(&tab), Some(t) if !t.state.contains("已退出"));
+            let mut r = if alive {
+                let r = self.inject_pty(tab, &name);
+                if r == "fired:pty" { "fired:pty-deferred".to_string() } else { r }
+            } else {
+                "missed:spawn-timeout".to_string()
+            };
+            if r.starts_with("fired") {
+                self.tasks[i].last_fire_ms = Some(now);
+            }
+            self.tasks[i].last_result.clone_from(&r);
+            self.dirty_tasks = true;
+            self.dirty_layout = true;
+            let evt = if r.starts_with("fired") { "task.fired" } else { "task.missed" };
+            r.push_str(":spawn-wait-timeout");
+            self.push_event(evt, &name, tab, 0, &r);
+            self.log(&format!("task {name}: spawn 等待超时（{}ms），{evt}", self.spawn_wait_timeout.as_millis()));
+        }
         // 先处理超时未回执的 hook 下发：降级走 PTY（(c) 主、(a) 降，冻结稿六）。
         if !self.pending.is_empty() {
             let expired: Vec<PendingFire> = self
@@ -815,12 +846,20 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
             if self.tasks[i].paused || self.tasks[i].next_ms > now {
                 continue;
             }
+            if self.tasks[i].spawn_wait.is_some() {
+                continue; // 已拉起、在等 hello 补发，不重复 spawn
+            }
             let (tab_id, name, message, queue, wi) = {
                 let t = &self.tasks[i];
                 (t.tab, t.name.clone(), t.message.clone(), t.when_idle == "queue", t.when_idle.clone())
             };
+            let has_spawn = self.tasks[i].spawn.is_some();
             let pane_dead = matches!(self.tabs.get(&tab_id), Some(tab) if tab.state.contains("已退出"));
-            let (result, pause) = if pane_dead {
+            let tab_gone = !self.tabs.contains_key(&tab_id) && !self.layout.tabs.iter().any(|t| t.id == tab_id);
+            let (result, pause) = if (pane_dead || tab_gone) && has_spawn {
+                // 离线唤醒：带 spawn 的任务不再 missed+暂停，"死了就拉起来"。
+                self.wake_spawn(i)
+            } else if pane_dead {
                 ("missed:pane-dead".to_string(), true)
             } else if !self.tabs.contains_key(&tab_id) {
                 if self.layout.tabs.iter().any(|t| t.id == tab_id) {
@@ -854,7 +893,12 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
             } else if self.hook_seen.contains(&tab_id) {
                 // 发现 B：曾注册、当前掉线（pi 退了 zsh 还活着之类）→ skip 本轮报 hook-down，
                 // 不往裸 shell 注垃圾；pane 里重开 pi 会自动重连接住下一轮。
-                ("missed:hook-down".to_string(), false)
+                // 带 spawn 的任务例外：shell 活着，直接把 argv 注进去把 pi 拉回来。
+                if has_spawn {
+                    self.wake_spawn(i)
+                } else {
+                    ("missed:hook-down".to_string(), false)
+                }
             } else if queue || !self.busy_by_osc(tab_id) {
                 (self.inject_pty(tab_id, &name), false)
             } else {
@@ -909,6 +953,49 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
         }
     }
 
+    /// 离线唤醒：目标不在线时按 task.spawn 把它拉起来。
+    /// shell 活着（hook-down）→ 原地注入命令行；pane 死/懒 → spawn_existing 重拉该 tab；
+    /// tab 已删 → 新建。拉起后置 spawn_wait 等新 pane 的 hook_hello，hello 到达才补发
+    /// 本轮消息（走 (c)）；超时在 tick 里兜底。失败 = 配置错，paused 防风暴。
+    fn wake_spawn(&mut self, idx: usize) -> (String, bool) {
+        let (argv, tab_id, name) = {
+            let t = &self.tasks[idx];
+            (t.spawn.clone().unwrap_or_default(), t.tab, t.name.clone())
+        };
+        let args = split_args(&argv);
+        if args.is_empty() {
+            return ("missed:spawn-failed(empty)".into(), true);
+        }
+        let cmd = args.iter().map(|a| shell_arg(a)).collect::<Vec<_>>().join(" ") + "\n";
+        let alive_shell = matches!(self.tabs.get(&tab_id), Some(t) if !t.state.contains("已退出"));
+        let in_layout = self.layout.tabs.iter().any(|t| t.id == tab_id);
+        let target = if alive_shell {
+            Some(tab_id)
+        } else if in_layout {
+            let cwd = self.layout.tabs.iter().find(|t| t.id == tab_id).map(|t| t.cwd.clone()).unwrap_or_default();
+            self.spawn_existing(tab_id, cwd, None).ok().map(|()| tab_id)
+        } else {
+            let cwd = crate::home_dir().to_string_lossy().into_owned();
+            self.spawn(cwd, None, Vec::new()).ok()
+        };
+        let Some(id) = target else {
+            self.log(&format!("task {name}: spawn 失败 [{argv}]"));
+            return ("missed:spawn-failed".into(), true);
+        };
+        if let Some(tab) = self.tabs.get_mut(&id) {
+            let _ = tab.writer.write_all(cmd.as_bytes());
+        }
+        if let Some(t) = self.tasks.get_mut(idx) {
+            t.tab = id;
+            t.spawn_wait = Some(std::time::Instant::now());
+        }
+        self.dirty_tasks = true;
+        self.dirty_layout = true;
+        self.push_event("task.spawned", &name, id, 0, &argv);
+        self.log(&format!("task {name}: 拉起 [{argv}] → tab #{id}，等 hook hello"));
+        ("spawning".into(), false)
+    }
+
     /// hook 长驻消息：hello 登记写端；ack/done 按 (task, seq) 对账（冻结稿八-2）。
     fn hook_msg(&mut self, tab: u64, method: &str, params: crate::proto::ReportParams, stream: Option<UnixStream>) {
         match method {
@@ -917,6 +1004,19 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                     self.hooks.insert(tab, s);
                     self.hook_seen.insert(tab);
                     self.log(&format!("tab #{tab} hook 长驻连接就绪"));
+                    // 离线唤醒：新 pane 的 hook 到了，把等它的任务 next_ms 置 0，
+                    // 下一轮 tick 立即重 fire（走 (c) 正常通道）。
+                    let mut woke = false;
+                    for t in self.tasks.iter_mut() {
+                        if t.tab == tab && t.spawn_wait.take().is_some() {
+                            t.next_ms = 0;
+                            woke = true;
+                        }
+                    }
+                    if woke {
+                        self.dirty_tasks = true;
+                        self.log(&format!("tab #{tab} hello 到达，deferred 任务立即重发"));
+                    }
                 }
             }
             "pi_dock.task_ack" | "pi_dock.task_done" => {
@@ -1035,6 +1135,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                 task.every_ms,
                 task.at.as_deref(),
                 &task.when_idle,
+                task.spawn.as_deref(),
                 now,
             ) {
                 Err(e) => json!({"op": "ack", "ok": false, "error": e}),
@@ -1042,7 +1143,8 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                     // next_ms 以 daemon 自己算的为准：不信任发送方时钟。
                     if self.tasks.iter().any(|x| x.name == t.name) {
                         json!({"op": "ack", "ok": false, "error": format!("任务名 {} 已占用", t.name)})
-                    } else if !self.layout.tabs.iter().any(|x| x.id == t.tab) {
+                    } else if t.spawn.is_none() && !self.layout.tabs.iter().any(|x| x.id == t.tab) {
+                        // 带 spawn 的任务允许 tab 已关：离线唤醒的语义就是"不在就拉起"。
                         json!({"op": "ack", "ok": false, "error": format!("tab #{} 不存在（先新建 tab）", t.tab)})
                     } else {
                         t.next_ms = now + (t.next_ms.saturating_sub(now)).max(1_000);
@@ -1163,6 +1265,8 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
         // tab 关了，hook 长驻连接和在途 pending 都得销账，不然超时降级往死的 PTY 里写。
         self.hooks.remove(&id);
         self.pending.retain(|p| p.tab != id);
+        // spawn_wait 不取消：被关的若是刚拉起的 tab，超时兜底会记 missed:spawn-timeout，
+        // 下个周期再试（带 spawn 的任务语义就是"不在就拉"）。
         let next = self.order.iter().find(|x| **x != id).copied().unwrap_or(0);
         if let Some(tab) = self.tabs.remove(&id) {
             let pid = tab.pid;

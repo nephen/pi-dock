@@ -208,8 +208,8 @@ pub fn send(target: &str, text: &str) -> Result<(), String> {
 /// `pi-dock task add` 的参数拆分：flag 吃掉自己的值，其余按位置落 pos。
 /// 抽成纯函数是为了钉住回归：flag 值泄进 message 曾经只在真联调里暴露。
 #[allow(clippy::type_complexity)]
-pub fn task_add_args(rest: &[String]) -> Result<(Vec<String>, Option<u64>, Option<String>, bool), String> {
-    let (mut pos, mut every, mut at, mut queue) = (Vec::new(), None, None, false);
+pub fn task_add_args(rest: &[String]) -> Result<(Vec<String>, Option<u64>, Option<String>, bool, Option<String>), String> {
+    let (mut pos, mut every, mut at, mut queue, mut spawn) = (Vec::new(), None, None, false, None);
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -222,6 +222,10 @@ pub fn task_add_args(rest: &[String]) -> Result<(Vec<String>, Option<u64>, Optio
                 at = Some(rest.get(i + 1).ok_or("--at 缺参数")?.clone());
                 i += 2;
             }
+            "--spawn" => {
+                spawn = Some(rest.get(i + 1).ok_or("--spawn 缺参数")?.clone());
+                i += 2;
+            }
             "--queue" => {
                 queue = true;
                 i += 1;
@@ -232,20 +236,20 @@ pub fn task_add_args(rest: &[String]) -> Result<(Vec<String>, Option<u64>, Optio
             }
         }
     }
-    Ok((pos, every, at, queue))
+    Ok((pos, every, at, queue, spawn))
 }
 
 /// `pi-dock task add|list|rm`。add 的日程/文本校验在 tasks::new_task，daemon 会再校一遍。
 pub fn task(sub: &str, rest: &[String]) -> Result<(), String> {
     match sub {
         "add" => {
-            let (pos, every, at, queue) = task_add_args(rest)?;
+            let (pos, every, at, queue, spawn) = task_add_args(rest)?;
             if pos.len() < 3 {
-                return Err("用法: pi-dock task add <tab> <名字> [--every 6h|--at 09:00] [--queue] <消息...>".into());
+                return Err("用法: pi-dock task add <tab> <名字> [--every 6h|--at 09:00] [--queue] [--spawn 'pi --bot x'] <消息...>".into());
             }
             let cards = cards(&crate::dock_dir())?;
             let tab = resolve_card(&cards, &pos[0])?;
-            let task = crate::tasks::new_task(&pos[1], tab, &pos[2..].join(" "), every, at.as_deref(), if queue { "queue" } else { "" }, crate::tasks::now_ms())?;
+            let task = crate::tasks::new_task(&pos[1], tab, &pos[2..].join(" "), every, at.as_deref(), if queue { "queue" } else { "" }, spawn.as_deref(), crate::tasks::now_ms())?;
             let ack = one_shot(&crate::proto::ClientMsg::TaskAdd { task: task.clone() })?;
             if ack.get("ok").and_then(|v| v.as_bool()) == Some(true) {
                 let sched = match (task.at.as_deref(), task.every_ms) {
@@ -274,7 +278,8 @@ pub fn task(sub: &str, rest: &[String]) -> Result<(), String> {
                     _ => "?".into(),
                 };
                 let pause = if t["paused"].as_bool().unwrap_or(false) { " [暂停]" } else { "" };
-                println!("{}  tab #{}  {sched}  下次 {}  上次 {}{pause}", t["name"].as_str().unwrap_or("?"), t["tab"], crate::tasks::fmt_local(t["next_ms"].as_u64().unwrap_or(0)), t["last_result"].as_str().unwrap_or("未触发"));
+                let wake = if t["spawn"].as_str().is_some() { " [离线唤醒]" } else { "" };
+                println!("{}  tab #{}  {sched}  下次 {}  上次 {}{wake}{pause}", t["name"].as_str().unwrap_or("?"), t["tab"], crate::tasks::fmt_local(t["next_ms"].as_u64().unwrap_or(0)), t["last_result"].as_str().unwrap_or("未触发"));
             }
             Ok(())
         }
@@ -549,14 +554,16 @@ mod cli_tests {
     fn task_add_args_flag_values_stay_out_of_message() {
         // 回归：--every 的值曾经泄进消息（"5s 做晨报"）。
         let v = |s: &[&str]| -> Vec<String> { s.iter().map(|x| x.to_string()).collect() };
-        let (pos, every, at, queue) = task_add_args(&v(&["1", "morning", "--every", "5s", "做晨报"])).unwrap();
+        let (pos, every, at, queue, spawn) = task_add_args(&v(&["1", "morning", "--every", "5s", "做晨报"])).unwrap();
         assert_eq!(pos, v(&["1", "morning", "做晨报"]));
         assert_eq!(every, Some(5_000));
         assert_eq!(at, None);
         assert!(!queue);
-        let (pos, every, at, queue) = task_add_args(&v(&["bot:x", "n", "--at", "09:00", "--queue", "a b", "--every", "6h"])).unwrap();
+        assert_eq!(spawn, None);
+        let (pos, every, at, queue, spawn) = task_add_args(&v(&["bot:x", "n", "--at", "09:00", "--queue", "a b", "--every", "6h", "--spawn", "pi --bot x"])).unwrap();
         assert_eq!(pos, v(&["bot:x", "n", "a b"]), "flag 夹在消息中间也要被吃掉");
         assert_eq!((every, at.as_deref(), queue), (Some(21_600_000), Some("09:00"), true));
+        assert_eq!(spawn.as_deref(), Some("pi --bot x"));
         assert!(task_add_args(&v(&["1", "n", "m", "--every"])).is_err(), "--every 缺值");
         assert!(task_add_args(&v(&["1", "n", "m", "--every", "wk"])).is_err(), "坏时长");
     }
