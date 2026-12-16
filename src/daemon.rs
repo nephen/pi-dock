@@ -1268,8 +1268,23 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                 let name = name.trim().to_string();
                 if let Some(id) = view {
                     if let Some(tab) = self.layout.tabs.iter_mut().find(|t| t.id == id) {
-                        tab.manual_name = if name.is_empty() { None } else { Some(name) };
+                        tab.manual_name = if name.is_empty() { None } else { Some(name.clone()) };
                         self.dirty_layout = true;
+                    }
+                    // 同步 pi 侧的 tab 名（等价 /tabname）：bot 卡剥掉锁定的「bot · 」前缀，
+                    // 会话名只存任务部分（pi-tab-title 约定如此，否则 π 链会拼双前缀）。
+                    // 清除手动名不回推（旧名无从恢复）；hook 没注册/断流都只影响同步，
+                    // 不影响卡片改名本身。
+                    if !name.is_empty() {
+                        let bot = self.tabs.get(&id).and_then(|t| bot_name(&t.summary.cwd));
+                        if let Some(task) = session_rename_name(&name, bot.as_deref()) {
+                            if let Some(h) = self.hooks.get_mut(&id) {
+                                let line = serde_json::json!({"method": "pi_dock.rename", "params": {"name": task}});
+                                if writeln!(h, "{line}").is_err() {
+                                    self.hooks.remove(&id);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1754,7 +1769,7 @@ fn split_args(raw: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bot_name, card_display_name, card_name, hook_owns_session, is_descendant, merge_title, pane_id_to_tab, parent_of, peer_pid, seq_is_fresh, shell_arg, shell_quote, split_args};
+    use super::{bot_name, card_display_name, card_name, hook_owns_session, is_descendant, merge_title, pane_id_to_tab, parent_of, peer_pid, seq_is_fresh, session_rename_name, shell_arg, shell_quote, split_args};
     use crate::proto::{ClientMsg, Inbound};
 
     #[test]
@@ -1809,6 +1824,19 @@ mod tests {
         assert_eq!(merge_title("", "⠸ 安装 pi-dock 替代 herdr").as_deref(), Some("安装 pi-dock 替代 herdr"));
         assert_eq!(merge_title("安装 pi-dock 替代 herdr", "⠼ 安装 pi-dock 替代 herdr"), None, "spinner 帧不该写盘");
         assert_eq!(merge_title("旧名", "⠹ 新名").as_deref(), Some("新名"));
+    }
+
+    #[test]
+    fn session_rename_strips_locked_bot_prefix() {
+        // bot 卡：manual 存的是「bot · 任务」，pi 会话名只要任务部分
+        assert_eq!(session_rename_name("xops · X 引流", Some("xops")).as_deref(), Some("X 引流"));
+        // 裸旧名（没有前缀）：整段当任务名推过去
+        assert_eq!(session_rename_name("test", Some("xops")).as_deref(), Some("test"));
+        // 名字只剩 bot 名：不回推（推空名会把 pi-tab-title 洗掉，不如不动）
+        assert_eq!(session_rename_name("xops", Some("xops")), None);
+        // 普通卡：全名即任务名
+        assert_eq!(session_rename_name(" 千岛定价 ", None).as_deref(), Some("千岛定价"));
+        assert_eq!(session_rename_name("", None), None);
     }
 
     #[test]
@@ -2044,6 +2072,22 @@ fn card_display_name(
 fn bot_name(cwd: &str) -> Option<String> {
     let (parent, name) = cwd.trim_end_matches('/').rsplit_once('/')?;
     (parent.rsplit_once('/').map_or(parent, |(_, last)| last) == "bots").then(|| name.to_string())
+}
+
+/// pi-dock 改名同步给 pi 会话名（/tabname 那侧）时推什么：bot 卡剥掉锁定的
+/// 「bot · 」前缀只给任务名（pi-tab-title 约定，否则 π 链会拼回双前缀）；普通卡给全名。
+/// 剥完为空（名字只剩 bot 名）则不回推，返回 None。
+fn session_rename_name(name: &str, bot: Option<&str>) -> Option<String> {
+    let task = match bot {
+        Some(b) => name.strip_prefix(&format!("{b} · ")).unwrap_or(name),
+        None => name,
+    }
+    .trim()
+    .to_string();
+    if task.is_empty() || Some(task.as_str()) == bot.map(|b| b as &str) {
+        return None;
+    }
+    Some(task)
 }
 
 fn peer_pid(stream: &UnixStream) -> Option<u32> {

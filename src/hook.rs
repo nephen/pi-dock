@@ -109,6 +109,13 @@ function connectHook() {
       let msg;
       try { msg = JSON.parse(line); } catch { continue; }
       if (msg.method === "pi_dock.task_fire") fireTask(msg.params || {});
+      // pi-dock 侧改名 → 同步 pi 会话名（等价 /tabname，pi-tab-title 会跟这个源收敛）。
+      if (msg.method === "pi_dock.rename") {
+        const n = String((msg.params && msg.params.name) || "").trim();
+        if (n && typeof piRef?.setSessionName === "function") {
+          try { if (piRef.getSessionName?.() !== n) piRef.setSessionName(n); } catch {}
+        }
+      }
     }
   });
   const down = () => {
@@ -278,7 +285,7 @@ mod tests {
         }
         assert!(SOURCE.contains("pi_dock.report_session"));
         // (c) 主通道协议面：长驻 hello、fire 接收、ack/done 回执、busy 起算点、SDK。
-        for token in ["pi_dock.hook_hello", "pi_dock.task_fire", "pi_dock.task_ack", "pi_dock.task_done", "before_agent_start", "agent_settled", "dock-task", "export function selfTabId", "export async function dockTaskAdd"] {
+        for token in ["pi_dock.hook_hello", "pi_dock.task_fire", "pi_dock.rename", "pi_dock.task_ack", "pi_dock.task_done", "before_agent_start", "agent_settled", "dock-task", "export function selfTabId", "export async function dockTaskAdd"] {
             assert!(SOURCE.contains(token), "hook 少了 {token}");
         }
     }
