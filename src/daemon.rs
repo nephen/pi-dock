@@ -1786,16 +1786,34 @@ mod tests {
         assert_eq!(bot_name("/x/y/bots/n/").as_deref(), Some("n"), "尾斜杠不影响");
         assert_eq!(bot_name("/root/.pi/agent/bots").as_deref(), None, "bots 目录本身不是 bot");
         let bots_cwd = "/root/.pi/agent/bots/pibot-dev";
-        // 格式修订（用户 2026-12-16 拍板）：bot 卡尾段用 bot 名，不再用 tab cwd，也不带 π 前缀。
+        // 格式再修（用户 2026-12-16 拍板，覆盖 9c80253 尾段方案）：bot 卡前缀形态「bot · 任务」，
+        // 侧栏宽度截尾时先保 bot 名。
         assert_eq!(
             card_display_name(&None, "", "重写 herdr 会话坞", bots_cwd, "/root", true, 23),
-            "重写 herdr 会话坞 - pibot-dev",
-            "bot 卡尾段钉 bot 名，布局 cwd 是家目录也不省略"
+            "pibot-dev · 重写 herdr 会话坞",
+            "bot 卡前缀形态"
         );
-        // 布局 cwd 空 → 退会话 cwd，bot 卡形态不变。
+        // 布局 cwd 空 → 退会话 cwd，bot 判定不变。
         assert_eq!(
             card_display_name(&None, "", "重写 herdr", bots_cwd, "", true, 23),
-            "重写 herdr - pibot-dev"
+            "pibot-dev · 重写 herdr"
+        );
+        // OSC 透传遇 9c80253 存盘旧形态「任务 - bot」→ 转前缀，防双拼。
+        assert_eq!(
+            card_display_name(&None, "X 日更运营 - xops", "", "/root/.pi/agent/bots/xops", "/root", false, 29),
+            "xops · X 日更运营",
+            "盘上旧尾段形态要能转新前缀形态"
+        );
+        // OSC 透传遇旧 π 形态「π - X - bot」→ 同样转前缀。
+        assert_eq!(
+            card_display_name(&None, "π - X 日更 - xops", "", "/root/.pi/agent/bots/xops", "/root", false, 29),
+            "xops · X 日更",
+            "π 旧形态剥前缀剥尾段再拼"
+        );
+        // 无会话名、标题就是 π - bot → 只显 bot 名，不拼「bot · bot」。
+        assert_eq!(
+            card_display_name(&None, "π - pibot-dev", "", bots_cwd, "/root", false, 23),
+            "pibot-dev"
         );
         // 无会话名无标题 → bot 名兜底。
         assert_eq!(card_display_name(&None, "", "", bots_cwd, bots_cwd, false, 23), "pibot-dev");
@@ -1811,15 +1829,15 @@ mod tests {
 
     #[test]
     fn card_name_tail_uses_bot_home_or_dir() {
-        // 三种尾段形态（用户 2026-12-16 拍板）：bot 名 / 家目录省略 / 目录名。
-        assert_eq!(card_name("⠸ 安装 pi-dock", "重写 herdr", "/root", Some("xops"), true).as_deref(), Some("重写 herdr - xops"));
+        // 普通卡尾段形态（用户 2026-12-16 拍板）：家目录省略 / 目录名；bot 卡已改前缀形态。
+        assert_eq!(card_name("⠸ 安装 pi-dock", "重写 herdr", "/root", Some("xops"), true).as_deref(), Some("xops · 重写 herdr"), "bot 卡前缀形态");
         assert_eq!(card_name("", "千岛", "/root", None, true).as_deref(), Some("千岛"), "家目录普通卡省略尾段");
         assert_eq!(card_name("", "千岛", "/root/proj/x/", None, true).as_deref(), Some("千岛 - x"), "尾斜杠不影响 basename");
         // 无会话名 → 退回 OSC 标题，家目录不拼尾段。
         assert_eq!(card_name("⠸ 安装 pi-dock", "", "/root", None, true).as_deref(), Some("安装 pi-dock"));
         // OSC 透传路径：「π - 」开头的标题剥前缀（连旧尾段）再拼新尾段。
         assert_eq!(card_name("π - 千岛 - root", "千岛", "/root", None, false).as_deref(), Some("千岛"));
-        assert_eq!(card_name("π - 重写 herdr - xops", "", "/root", Some("xops"), false).as_deref(), Some("重写 herdr - xops"), "旧尾段是 bot 名也剥");
+        assert_eq!(card_name("π - 重写 herdr - xops", "", "/root", Some("xops"), false).as_deref(), Some("xops · 重写 herdr"), "旧 π 形态 bot 尾段转前缀");
         assert_eq!(card_name("⠸ 安装 pi-dock", "重写 herdr", "/root", None, false).as_deref(), Some("安装 pi-dock"));
         // 非 hook 但 auto_title 是裸名兜底（== 会话名）→ 两条路径收敛同形态。
         assert_eq!(card_name("重写 herdr", "重写 herdr", "/data/proj", None, false).as_deref(), Some("重写 herdr - proj"));
@@ -1829,6 +1847,8 @@ mod tests {
         assert_eq!(card_name("vim notes.md", "重写 herdr", "/root", None, false).as_deref(), Some("vim notes.md"));
         // cwd 为空 → 只留任务名。
         assert_eq!(card_name("", "千岛", "", None, true).as_deref(), Some("千岛"));
+        // 9c80253 存盘旧形态「任务 - bot」（非 π）也转前缀，防双拼。
+        assert_eq!(card_name("X 日更运营 - xops", "", "/root", Some("xops"), false).as_deref(), Some("xops · X 日更运营"));
     }
 
     #[test]
@@ -1920,22 +1940,31 @@ fn card_name(auto_title: &str, session_name: &str, cwd: &str, bot: Option<&str>,
     let pick = if from_hook { named.clone().or(title) } else { title.or(named.clone()) };
     pick.map(|p| {
         let prefixed = p.starts_with("π - ") || p.starts_with("π-") || p.starts_with("pi - ");
-        if !from_hook && !prefixed && named.as_deref() != Some(p.as_str()) {
+        // shell 自设标题（非 π、与会话名不同）原样透传——仅限普通卡；
+        // bot 卡一律走下面的前缀形态，否则盘上旧形态（"任务 - bot"）永远转不过来。
+        if bot.is_none() && !from_hook && !prefixed && named.as_deref() != Some(p.as_str()) {
             return p;
         }
-        let base = if prefixed {
-            let r = strip_pi_prefix(&p);
-            // 旧 π 格式尾部自带一段「 - <旧尾段>」（目录名或 bot 名），剥掉防双拼。
-            match r.rsplit_once(" - ") {
-                Some((n, t)) if Some(t) == bot || Some(t) == cwd_basename(cwd).as_deref() => n.to_string(),
-                _ => r.to_string(),
-            }
-        } else {
-            p
+        // 任务名提取：剥 π 前缀，再剥旧尾段（" - <bot>" / " - <目录>"，含 9c80253 存盘的"任务 - bot"）防双拼。
+        let bare = if prefixed { strip_pi_prefix(&p) } else { p.as_str() };
+        let task = match bare.rsplit_once(" - ") {
+            Some((n, t)) if Some(t) == bot || Some(t) == cwd_basename(cwd).as_deref() => n.to_string(),
+            _ => bare.to_string(),
         };
-        match bot.map(|b| b.to_string()).or_else(|| if is_home_dir(cwd) { None } else { cwd_basename(cwd) }) {
-            Some(t) => format!("{base} - {t}"),
-            None => base,
+        match bot {
+            // 用户拍板：bot 卡前缀形态「bot · 任务」，侧栏截断先保 bot 名；无任务名只显 bot 名。
+            Some(b) => {
+                if task.is_empty() || task == b {
+                    b.to_string()
+                } else {
+                    format!("{b} · {task}")
+                }
+            }
+            // 普通卡维持 9c80253：家目录省略尾段，其他目录留目录名。
+            None => match cwd_basename(cwd).filter(|_| !is_home_dir(cwd)) {
+                Some(d) => format!("{task} - {d}"),
+                None => task,
+            },
         }
     })
 }
