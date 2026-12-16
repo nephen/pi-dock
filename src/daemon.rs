@@ -238,6 +238,8 @@ pub fn run_server_at(dir: &Path, start: Start) -> Result<(), String> {
                     }
                 }
             }
+            // layout 重载点：Fresh 启动 tabs 本就 ⊆ layout，no-op 保险。
+            world.reconcile_orphans();
         }
         Start::Import { from, token } => {
             let mut taken: Option<(handoff::Manifest, Vec<(handoff::PaneState, OwnedFd, File, File)>)> = None;
@@ -262,6 +264,8 @@ pub fn run_server_at(dir: &Path, start: Start) -> Result<(), String> {
             for (pane, master, reader, writer) in rows {
                 world.adopt(pane, master, reader, writer);
             }
+            // handoff 是幽灵 pane 的唯一入口：adopt 完立刻收口。
+            world.reconcile_orphans();
         }
     }
 
@@ -955,6 +959,28 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
         }
     }
 
+    /// handoff 遗留的活 pane 可能进了 self.tabs 却不在 layout（幽灵 card 30 事故）：
+    /// 旧 daemon 的 tabs 比 layout 多时，manifest 会把孤儿 pane 一起交过来。
+    fn orphans_of(tab_ids: &[u64], layout_ids: &[u64]) -> Vec<u64> {
+        tab_ids.iter().copied().filter(|id| !layout_ids.contains(id)).collect()
+    }
+
+    /// 收口 layout↔tabs 不一致（Import adopt 完 / Fresh spawn 完各调一次）：
+    /// 不在 layout 的 tab 一律注销——drop PtyTab 关 master fd，孤儿 shell/pi 收 SIGHUP 退出；
+    /// hooks/pending/order 一并销账。选注销不选收编：收编要给孤儿编 layout 条目，
+    /// 可能把同一会话挂成第二个 tab（双写 jsonl 比幽灵卡危险得多）。
+    fn reconcile_orphans(&mut self) {
+        let layout_ids: Vec<u64> = self.layout.tabs.iter().map(|t| t.id).collect();
+        let tab_ids: Vec<u64> = self.tabs.keys().copied().collect();
+        for id in Self::orphans_of(&tab_ids, &layout_ids) {
+            self.tabs.remove(&id);
+            self.hooks.remove(&id);
+            self.pending.retain(|p| p.tab != id);
+            self.order.retain(|o| *o != id);
+            self.log(&format!("reconcile: tab #{id} 不在 layout，注销孤儿 pane"));
+        }
+    }
+
     /// 离线唤醒：目标不在线时按 task.spawn 把它拉起来。
     /// shell 活着（hook-down）→ 原地注入命令行；pane 死/懒 → spawn_existing 重拉该 tab；
     /// tab 已删 → 新建。拉起后置 spawn_wait 等新 pane 的 hook_hello，hello 到达才补发
@@ -1005,6 +1031,12 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
     fn hook_msg(&mut self, tab: u64, method: &str, params: crate::proto::ReportParams, stream: Option<UnixStream>) {
         match method {
             "pi_dock.hook_hello" => {
+                // 孤儿 pane（layout 无此 tab）的 hello 不收：不给它留推 task_fire 的口子，
+                // 连接随 stream drop 关闭，对方 hook 会安静重连直到进程退。
+                if !self.layout.tabs.iter().any(|t| t.id == tab) {
+                    self.log(&format!("忽略非 layout tab #{tab} 的 hook hello（孤儿 pane）"));
+                    return;
+                }
                 if let Some(s) = stream {
                     self.hooks.insert(tab, s);
                     self.hook_seen.insert(tab);
@@ -1849,6 +1881,14 @@ mod tests {
         assert_eq!(card_name("", "千岛", "", None, true).as_deref(), Some("千岛"));
         // 9c80253 存盘旧形态「任务 - bot」（非 π）也转前缀，防双拼。
         assert_eq!(card_name("X 日更运营 - xops", "", "/root", Some("xops"), false).as_deref(), Some("xops · X 日更运营"));
+    }
+
+    #[test]
+    fn orphans_of_finds_tabs_missing_from_layout() {
+        // 幽灵 card 30 事故的回归钉：tabs 有、layout 无 = 孤儿，reconcile 该注销。
+        assert_eq!(super::World::orphans_of(&[1, 30, 2], &[1, 2]), vec![30]);
+        assert_eq!(super::World::orphans_of(&[1, 2], &[1, 2, 3]), Vec::<u64>::new(), "layout 多不算孤儿");
+        assert_eq!(super::World::orphans_of(&[], &[1]), Vec::<u64>::new());
     }
 
     #[test]
