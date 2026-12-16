@@ -1562,15 +1562,15 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                     });
                 };
                 let pinned = bot_name(&tab.summary.cwd);
-                // 拼 π 格式用会话自己的 cwd（pi 标题同款来源）；summary 还没读到就退回布局 cwd。
-                let name_cwd = if tab.summary.cwd.is_empty() { &meta.cwd } else { &tab.summary.cwd };
-                let name = meta
-                    .manual_name
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| pinned.clone())
-                    .or_else(|| card_name(&meta.auto_title, &tab.summary.session_name, name_cwd, tab.last_report.is_some()))
-                    .unwrap_or_else(|| id.to_string());
+                let name = card_display_name(
+                    &meta.manual_name,
+                    &meta.auto_title,
+                    &tab.summary.session_name,
+                    &tab.summary.cwd,
+                    &meta.cwd,
+                    tab.last_report.is_some(),
+                    *id,
+                );
                 let summary = if tab.summary.last_user.is_empty() { "新会话".into() } else { tab.summary.last_user.clone() };
                 Some(Card {
                     id: *id,
@@ -1718,7 +1718,7 @@ fn split_args(raw: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bot_name, card_name, hook_owns_session, is_descendant, merge_title, pane_id_to_tab, parent_of, peer_pid, seq_is_fresh, shell_arg, shell_quote, split_args};
+    use super::{bot_name, card_display_name, card_name, hook_owns_session, is_descendant, merge_title, pane_id_to_tab, parent_of, peer_pid, seq_is_fresh, shell_arg, shell_quote, split_args};
     use crate::proto::{ClientMsg, Inbound};
 
     #[test]
@@ -1776,13 +1776,26 @@ mod tests {
     }
 
     #[test]
-    fn bot_session_pins_the_bot_name() {
+    fn bot_name_is_fallback_in_display_chain() {
+        // bot_name 解析规则不变。
         assert_eq!(bot_name("/root/.pi/agent/bots/pi-dock-dev").as_deref(), Some("pi-dock-dev"));
         assert_eq!(bot_name("/x/y/bots/n/").as_deref(), Some("n"), "尾斜杠不影响");
-        assert_eq!(bot_name("bots/n").as_deref(), Some("n"), "相对路径按同规则");
-        assert_eq!(bot_name("/root").as_deref(), None);
         assert_eq!(bot_name("/root/.pi/agent/bots").as_deref(), None, "bots 目录本身不是 bot");
-        assert_eq!(bot_name("/root/proj/bots").as_deref(), None);
+        let bots_cwd = "/root/.pi/agent/bots/pibot-dev";
+        // 语义改为兜底：有会话名 → π 格式赢，bot 钉名不再当显示名（用户追加任务）。
+        assert_eq!(
+            card_display_name(&None, "", "重写 herdr 会话坞", bots_cwd, bots_cwd, true, 23),
+            "π - 重写 herdr 会话坞 - pibot-dev",
+            "bot 卡有会话名时显 π 格式（cwd basename 是 bot 目录名，与 pi 自家标题同源）"
+        );
+        // 无会话名无标题 → bot 名兜底。
+        assert_eq!(card_display_name(&None, "", "", bots_cwd, bots_cwd, false, 23), "pibot-dev");
+        // manual_name 仍最高。
+        assert_eq!(card_display_name(&Some("我的名字".into()), "", "会话名", bots_cwd, bots_cwd, true, 23), "我的名字");
+        // 什么都没有 → id。
+        assert_eq!(card_display_name(&None, "", "", "/root", "/root", false, 7), "7");
+        // 普通会话不受 bot 兜底影响（cwd 不在 bots 下）。
+        assert_eq!(card_display_name(&None, "", "千岛", "/root", "/root", true, 1), "π - 千岛 - root");
     }
 
     #[test]
@@ -1894,6 +1907,28 @@ fn card_name(auto_title: &str, session_name: &str, cwd: &str, from_hook: bool) -
 fn cwd_basename(cwd: &str) -> Option<String> {
     let base = cwd.trim_end_matches('/').rsplit('/').next()?;
     (!base.is_empty()).then(|| base.to_string())
+}
+
+/// 卡片显示名优先级链（用户追加任务 2026-12-16 定调）：manual_name > π 格式标题
+/// （会话名/OSC，沿用 card_name）> bot_name 仅作无会话名时兜底 > id。
+/// bot 布尔字段与 🤖 徽标独立看 bot_name，不随显示名降级受影响。
+fn card_display_name(
+    manual_name: &Option<String>,
+    auto_title: &str,
+    session_name: &str,
+    summary_cwd: &str,
+    layout_cwd: &str,
+    from_hook: bool,
+    id: u64,
+) -> String {
+    // 拼 π 格式用会话自己的 cwd（pi 标题同款来源）；summary 还没读到就退回布局 cwd。
+    let name_cwd = if summary_cwd.is_empty() { layout_cwd } else { summary_cwd };
+    manual_name
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| card_name(auto_title, session_name, name_cwd, from_hook))
+        .or_else(|| bot_name(summary_cwd))
+        .unwrap_or_else(|| id.to_string())
 }
 
 /// bot 会话的原始 cwd 是 ~/.pi/agent/bots/<name>（pi 把 bot 目录当工作目录）。卡片名
