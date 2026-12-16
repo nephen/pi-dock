@@ -2676,8 +2676,9 @@ mod tests {
         assert_eq!((rect.width, rect.height), (48, 5));
         let mut buf = Buffer::empty(Rect::new(0, 0, 100, 30));
         rename_dialog(&view).render(rect, &mut buf);
-        let txt: String = buf.content().iter().map(|c| c.symbol()).collect();
-        assert!(txt.contains("重命名") && txt.contains("新名字") && txt.contains("Enter"), "弹窗内容: {txt}");
+        // 宽字符每格一字后跟占位空格，拼回去再查
+        let txt: String = buf.content().iter().map(|c| c.symbol()).collect::<String>().replace(' ', "");
+        assert!(txt.contains("重命名tab#33") && txt.contains("新名字") && txt.contains("Enter确认"), "弹窗内容: {txt}");
         let (cx, _) = rename_caret(&view, Rect::new(0, 0, 100, 30));
         assert!(cx > rect.x && cx < rect.x + rect.width, "光标在框内");
     }
