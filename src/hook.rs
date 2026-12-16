@@ -109,6 +109,14 @@ function connectHook() {
       let msg;
       try { msg = JSON.parse(line); } catch { continue; }
       if (msg.method === "pi_dock.task_fire") fireTask(msg.params || {});
+      // 改名活标题的加分通道：盘上 session_info 才是权威（daemon 直接追加，任何机器 update 即生效）；
+      // 这里只在 hook 在位时顺手刷 pi 内存态（pi 核心公开 API），旧 hook 收不到也无副作用。
+      if (msg.method === "pi_dock.rename") {
+        const n = String((msg.params && msg.params.name) || "").trim();
+        if (n && typeof piRef?.setSessionName === "function") {
+          try { if (piRef.getSessionName?.() !== n) piRef.setSessionName(n); } catch {}
+        }
+      }
     }
   });
   const down = () => {
@@ -278,7 +286,7 @@ mod tests {
         }
         assert!(SOURCE.contains("pi_dock.report_session"));
         // (c) 主通道协议面：长驻 hello、fire 接收、ack/done 回执、busy 起算点、SDK。
-        for token in ["pi_dock.hook_hello", "pi_dock.task_fire", "pi_dock.task_ack", "pi_dock.task_done", "before_agent_start", "agent_settled", "dock-task", "export function selfTabId", "export async function dockTaskAdd"] {
+        for token in ["pi_dock.hook_hello", "pi_dock.task_fire", "pi_dock.rename", "pi_dock.task_ack", "pi_dock.task_done", "before_agent_start", "agent_settled", "dock-task", "export function selfTabId", "export async function dockTaskAdd"] {
             assert!(SOURCE.contains(token), "hook 少了 {token}");
         }
     }

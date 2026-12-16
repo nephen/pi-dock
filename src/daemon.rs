@@ -1271,13 +1271,19 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                         tab.manual_name = if name.is_empty() { None } else { Some(name.clone()) };
                         self.dirty_layout = true;
                     }
-                    // 改名同步 pi 的 tab 名——唯一路径：往会话 jsonl 追加 session_info（和 pi.setSessionName
-                    // 同款落盘形态，/resume、手机列表、重开后的 pi 都认）。已按用户定案去掉 hook 推
-                    // pi_dock.rename——插件间零耦合；代价=运行中 pi 的活标题要等重启才刷，盘上名字即刻已对。
-                    // bot 卡剥前缀只写任务名；清除手动名不动会话名。
+                    // 改名同步 pi 的 tab 名，两条腿：① 权威=往会话 jsonl 追加 session_info（pi.setSessionName
+                    // 同款落盘形态），别的机器 update 完 daemon 就生效；② 加分=推 hook 刷运行中 pi 的
+                    // 活标题（pi 核心公开 API；update 会自动带新 hook 文件，旧进程没 /reload 也只是暂不刷，
+                    // 不影响①）。bot 卡剥前缀只写任务名；清除手动名不动会话名。
                     if !name.is_empty() {
                         let bot = self.tabs.get(&id).and_then(|t| bot_name(&t.summary.cwd));
                         if let Some(task) = session_rename_name(&name, bot.as_deref()) {
+                            if let Some(h) = self.hooks.get_mut(&id) {
+                                let line = serde_json::json!({"method": "pi_dock.rename", "params": {"name": task}});
+                                if writeln!(h, "{line}").is_err() {
+                                    self.hooks.remove(&id);
+                                }
+                            }
                             let sp = self.layout.tabs.iter().find(|t| t.id == id).and_then(|t| t.session.clone());
                             if let Some(sp) = sp.filter(|p| Path::new(p).is_file()) {
                                 if append_session_info(Path::new(&sp), &task).is_some() {

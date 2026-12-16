@@ -1,6 +1,5 @@
-//! 改名同步的钉：只走会话 jsonl（和 pi.setSessionName 同款 session_info 行），
-//! hook 连接必须【收不到】任何推送——插件间零耦合是用户定案（89ed846 的
-//! pi_dock.rename 通道已按此删除）。
+//! 改名同步两条腿的钉：① 权威=会话 jsonl 追加 session_info 行；② 加分=推给在位的
+//! hook 刷新运行中 pi 的活标题。两条同值幂等；hook 旧/不在只影响②，不影响①。
 
 mod common;
 
@@ -9,7 +8,7 @@ use std::io::{BufRead, BufReader};
 use std::time::Duration;
 
 #[test]
-fn rename_syncs_via_session_file_only() {
+fn rename_syncs_via_file_and_hook_push() {
     let dir = std::env::temp_dir().join(format!("pi-dock-it-renamesync-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -46,12 +45,20 @@ fn rename_syncs_via_session_file_only() {
     assert_eq!(lines.len(), 2, "应只追加一行: {jsonl}");
     assert!(lines[1].contains("\"session_info\"") && lines[1].contains("改名同步试验") && lines[1].contains("cc0011aa"), "新行=同款条目: {}", lines[1]);
 
-    // ② hook 零耦合：改名之后连接上不许出现 pi_dock.rename。
+    // ② hook 在位时应收到活标题推送。
     let mut reader = BufReader::new(hook.try_clone().unwrap());
-    reader.get_mut().set_read_timeout(Some(Duration::from_millis(800))).ok();
+    reader.get_mut().set_read_timeout(Some(Duration::from_secs(2))).ok();
     let mut got = String::new();
-    while reader.read_line(&mut got).is_ok() && !got.is_empty() {
-        assert!(!got.contains("pi_dock.rename"), "改名不该再推 hook（插件零耦合）: {got}");
+    loop {
         got.clear();
+        match reader.read_line(&mut got) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if got.contains("pi_dock.rename") => {
+                assert!(got.contains("改名同步试验"), "推送内容与落盘同值: {got}");
+                return;
+            }
+            Ok(_) => {}
+        }
     }
+    panic!("hook 在位却没收到 pi_dock.rename——活标题同步腿断了");
 }

@@ -539,7 +539,11 @@ pub fn run(assume_yes: bool, via_handoff: bool, from_source: bool) -> Result<(),
         swap_binary(&new_bin, &current)?;
         println!("已替换 {}", current.display());
         spawn_import(&current, &dir, &handoff_sock, &token)?;
-        return wait_taken(&dir, &handoff_sock, before.len());
+        let r = wait_taken(&dir, &handoff_sock, before.len());
+        if r.is_ok() {
+            refresh_hook();
+        }
+        return r;
     }
 
     swap_binary(&new_bin, &current)?;
@@ -551,7 +555,19 @@ pub fn run(assume_yes: bool, via_handoff: bool, from_source: bool) -> Result<(),
     } else {
         println!("完成：{} 个 tab 已按 layout.json 恢复会话。", after.len());
     }
+    refresh_hook();
     Ok(())
+}
+
+/// 升级自带 hook 同步：二进制换新后把内嵌扩展文件也刷成同版本（幂等、拒覆盖他人文件）。
+/// 用户痛点（别的机器 update 完改名不同步）根子就在这——以前要手动再跑 install-hook。
+/// 运行中的 pi 进程仍需 /reload 才加载新 hook；新开的自动跟上。
+fn refresh_hook() {
+    match crate::hook::install() {
+        Ok((path, true)) => println!("已同步会话扩展（新开的 pi 即生效，运行中的要 /reload）：{}", path.display()),
+        Ok((_, false)) => {}
+        Err(e) => println!("注意：会话扩展未更新（{e}）——改名活标题同步要新 hook，可手动 pi-dock install-hook"),
+    }
 }
 
 /// 告诉旧 daemon 准备交接，拿回 handoff socket 和 token。
