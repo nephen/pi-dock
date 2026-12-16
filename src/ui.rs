@@ -53,6 +53,9 @@ struct View {
     status_at: Option<std::time::Instant>,
     renaming: bool,
     rename_buf: Vec<u8>,
+    /// 光标在 rename_buf 里的字节偏移（永远落在字符边界）。方向键/Home/End 移动它，
+    /// 输入/删除都发生在这里（用户：按方向键直接退出、光标盖在字上没法中段插入）。
+    rename_pos: usize,
     /// bot 卡改名的锁定前缀（bot 名）：只改 bot 后面的任务名，bot 身份不被改名抹掉。
     /// 非 bot 卡恒空。daemon 的 bot_name/🤖 徽标字段本就独立于显示名，这里只是把前缀
     /// 写回 manual_name，保住侧栏「bot · 任务」形态。
@@ -110,6 +113,7 @@ impl View {
             status_at: None,
             renaming: false,
             rename_buf: Vec::new(),
+            rename_pos: 0,
             rename_prefix: String::new(),
             menu: None,
             menu_hover: 0,
@@ -540,17 +544,27 @@ fn take_input(
             if esc_may_continue(pending, stall) {
                 return Ok(false);
             }
+            // CSI 编辑键：←/→/Home/End/Del/Ctrl+←→。不认的话序列首字节 ESC 会被当
+            // 取消键——方向键一按弹窗就没了（用户报）。其他 CSI（功能键/括号粘贴标记）
+            // 一律吞掉，也不许误判成 Esc。
+            if let Some((len, key)) = parse_edit_key(pending) {
+                pending.drain(..len);
+                apply_edit_key(view, key);
+                continue;
+            }
             // 按字节累积，Enter 时才转字符串：中文一个字的 3 字节不论怎么分批都丢不了。
             match pending.remove(0) {
                 0x1b => {
                     view.renaming = false;
                     view.rename_buf.clear();
+                    view.rename_pos = 0;
                     view.rename_prefix.clear();
                     pending.clear();
                 }
                 b'\n' | b'\r' => {
                     view.renaming = false;
                     let task = String::from_utf8_lossy(std::mem::take(&mut view.rename_buf).as_slice()).into_owned();
+                    view.rename_pos = 0;
                     let name = compose_rename(&view.rename_prefix, &task);
                     view.rename_prefix.clear();
                     pending.clear();
@@ -558,8 +572,11 @@ fn take_input(
                         return Ok(true);
                     }
                 }
-                0x7f | 0x08 => pop_utf8_char(&mut view.rename_buf),
-                b => view.rename_buf.push(b),
+                0x7f | 0x08 => view.rename_pos = del_before(&mut view.rename_buf, view.rename_pos),
+                b => {
+                    view.rename_buf.insert(view.rename_pos.min(view.rename_buf.len()), b);
+                    view.rename_pos = (view.rename_pos + 1).min(view.rename_buf.len());
+                }
             }
             continue;
         }
@@ -579,6 +596,10 @@ fn take_input(
                 }
                 if esc_may_continue(pending, stall) {
                     return Ok(false);
+                }
+                if let Some((len, _key)) = parse_edit_key(pending) {
+                    pending.drain(..len);
+                    continue;
                 }
                 // 向导同 renaming：按字节累积，不靠时序。只认 Esc 撤整个向导。
                 match pending.remove(0) {
@@ -752,7 +773,7 @@ fn take_input(
 /// 后续字节再定性。裸 ESC 立刻按键会让改名/向导被误杀（用户报"右键改名没反应"：真网
 /// 络下 SGR 序列常在 ESC 后断包）；人手按 Esc 两拍内不会有续字节，取消仍生效。
 fn esc_may_continue(pending: &[u8], stall: u8) -> bool {
-    pending.first() == Some(&0x1b) && pending.len() < 3 && stall < 2
+    pending.first() == Some(&0x1b) && stall < 2 && (pending.len() < 3 || csi_body_pending(pending))
 }
 
 fn mouse_prefix(buf: &[u8]) -> bool {
@@ -1221,10 +1242,10 @@ fn rename_dialog(view: &View) -> Paragraph<'static> {
 
 fn rename_caret(view: &View, area: Rect) -> (u16, u16) {
     let rect = rename_rect(area.width, area.height);
-    let buf = String::from_utf8_lossy(&view.rename_buf).into_owned();
-    // 输入行 = 框内第 2 行；「 名字 」宽 5 + 锁定的 bot 前缀宽 + 已输宽度。钳到屏内。
+    // 输入行 = 框内第 2 行；「 名字 」宽 5 + 锁定段宽 + 光标前那段文字的显示宽。
     let lock = if view.rename_prefix.is_empty() { 0 } else { unicode_width::UnicodeWidthStr::width(format!("{} · ", view.rename_prefix).as_str()) as u16 };
-    let x = rect.x + 1 + 5 + lock + unicode_width::UnicodeWidthStr::width(buf.as_str()) as u16;
+    let before = String::from_utf8_lossy(view.rename_buf.get(..view.rename_pos.min(view.rename_buf.len())).unwrap_or_default()).into_owned();
+    let x = rect.x + 1 + 5 + lock + unicode_width::UnicodeWidthStr::width(before.as_str()) as u16;
     (x.min(area.width.saturating_sub(1)), rect.y + 2)
 }
 
@@ -1232,6 +1253,7 @@ fn rename_caret(view: &View, area: Rect) -> (u16, u16) {
 fn begin_rename(view: &mut View, id: u64) {
     view.renaming = true;
     view.rename_buf.clear();
+    view.rename_pos = 0;
     view.rename_prefix.clear();
     if let Some(card) = view.cards.iter().find(|c| c.id == id) {
         if !card.bot_name.is_empty() {
@@ -1245,6 +1267,7 @@ fn begin_rename(view: &mut View, id: u64) {
                 None => card.name.clone(),
             };
             view.rename_buf.extend(task.bytes());
+            view.rename_pos = view.rename_buf.len();
         }
     }
 }
@@ -1260,6 +1283,119 @@ fn compose_rename(prefix: &str, task: &str) -> String {
         return prefix.to_string();
     }
     format!("{prefix} · {task}")
+}
+
+/// 弹窗文本编辑键（终端 CSI 序）。
+#[derive(Debug, PartialEq, Eq)]
+enum EditKey {
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    Home,
+    End,
+    Del,
+    /// 其他完整 CSI（功能键/括号粘贴标记等）：吞掉，不许误当 Esc。
+    Ignore,
+}
+
+/// 解析缓冲区开头的 CSI 序：None = 还不完整（继续等）；Some((消耗长度, 键))。
+/// 调用前必须已过 \x1b[< 鼠标分支。ESC O A–D（应用光标模式）也认。
+fn parse_edit_key(buf: &[u8]) -> Option<(usize, EditKey)> {
+    if buf.starts_with(b"\x1bO") && buf.len() >= 3 {
+        let key = match buf[2] {
+            b'D' => EditKey::Left,
+            b'C' => EditKey::Right,
+            b'A' | b'B' => EditKey::Ignore,
+            _ => EditKey::Ignore,
+        };
+        return Some((3, key));
+    }
+    if !buf.starts_with(b"\x1b[") {
+        return None;
+    }
+    let end = (2..buf.len()).find(|&i| (0x40..=0x7e).contains(&buf[i]))?;
+    let body = &buf[2..end];
+    let n = end + 1;
+    let key = match (buf[end], body) {
+        (b'D', b"") => EditKey::Left,
+        (b'C', b"") => EditKey::Right,
+        (b'D', b"1;5") => EditKey::WordLeft,
+        (b'C', b"1;5") => EditKey::WordRight,
+        (b'H', b"") | (b'~', b"1") | (b'~', b"7") => EditKey::Home,
+        (b'F', b"") | (b'~', b"4") | (b'~', b"8") => EditKey::End,
+        (b'~', b"3") => EditKey::Del,
+        _ => EditKey::Ignore,
+    };
+    Some((n, key))
+}
+
+/// 半截 CSI（\x1b[ 后面还没到终结字节）：不能直接当按键吃，否则参数被拆成
+/// 乱字符塞进名字里。限制长度防无终结字节的垃圾死等。
+fn csi_body_pending(buf: &[u8]) -> bool {
+    buf.starts_with(b"\x1b[") && buf.len() < 12 && !buf[2..].iter().any(|b| (0x40..=0x7e).contains(b))
+}
+
+fn char_start_before(buf: &[u8], pos: usize) -> usize {
+    let mut i = pos.saturating_sub(1);
+    while i > 0 && buf[i] & 0xC0 == 0x80 {
+        i -= 1;
+    }
+    if pos == 0 {
+        return 0;
+    }
+    i
+}
+
+fn char_end_after(buf: &[u8], pos: usize) -> usize {
+    let mut i = pos;
+    if i < buf.len() {
+        i += 1;
+        while i < buf.len() && buf[i] & 0xC0 == 0x80 {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn del_before(buf: &mut Vec<u8>, pos: usize) -> usize {
+    let start = char_start_before(buf, pos);
+    if start == pos && pos == 0 {
+        return 0;
+    }
+    let start = if pos == 0 { 0 } else { start };
+    buf.drain(start..pos);
+    start
+}
+
+fn apply_edit_key(view: &mut View, key: EditKey) {
+    let buf = &view.rename_buf;
+    let pos = view.rename_pos.min(buf.len());
+    view.rename_pos = match key {
+        EditKey::Left => char_start_before(buf, pos),
+        EditKey::Right => char_end_after(buf, pos),
+        EditKey::Home => 0,
+        EditKey::End => buf.len(),
+        EditKey::Del => char_end_after(buf, pos),
+        EditKey::WordRight => {
+            let mut i = pos;
+            while i < buf.len() && buf[i] == b' ' { i += 1; }
+            while i < buf.len() && buf[i] != b' ' { i = char_end_after(buf, i); }
+            i
+        }
+        EditKey::WordLeft => {
+            let mut i = pos;
+            while i > 0 && buf[i - 1] == b' ' { i -= 1; }
+            while i > 0 && buf[i - 1] != b' ' { i = char_start_before(buf, i); }
+            i
+        }
+        EditKey::Ignore => pos,
+    };
+    if let EditKey::Del = key {
+        let end = view.rename_pos;
+        view.rename_buf.drain(pos..end);
+        view.rename_pos = pos;
+    }
 }
 
 fn menu_hit(id: u64, x: u16, y: u16, width: u16, column: u16, row: u16) -> Option<(u64, u8)> {
@@ -2173,9 +2309,9 @@ fn fit(s: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply, begin_rename, compose_rename, copy_toast_rect, double_click_area, esc_may_continue, fit, is_double_click, memory_line, memory_text, rename_caret, rename_dialog, rename_rect, shift_area, slice_row,
+        apply, apply_edit_key, begin_rename, char_start_before, compose_rename, copy_toast_rect, del_before, double_click_area, esc_may_continue, fit, is_double_click, memory_line, memory_text, csi_body_pending, parse_edit_key, rename_caret, rename_dialog, rename_rect, shift_area, slice_row,
         mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast, render_help,
-        sidebar, system_line, totals_line, word_range, Card, Paint, View,
+        sidebar, system_line, totals_line, word_range, Card, EditKey, Paint, View,
         clear_cells, pop_utf8_char, resolve_tab_input, set_selection, task_detail_lines, task_header, task_panel, task_panel_rect, wiz_schedule,
         complete_utf8_len, menu_hit, tab_menu,
     };
@@ -2765,6 +2901,43 @@ mod tests {
         assert!(txt.contains("重命名tab#33") && txt.contains("新名字") && txt.contains("Enter确认"), "弹窗内容: {txt}");
         let (cx, _) = rename_caret(&view, Rect::new(0, 0, 100, 30));
         assert!(cx > rect.x && cx < rect.x + rect.width, "光标在框内");
+    }
+
+    #[test]
+    fn csi_edit_keys_parse_and_move_cursor() {
+        assert_eq!(parse_edit_key(b"\x1b[D"), Some((3, EditKey::Left)));
+        assert_eq!(parse_edit_key(b"\x1b[1;5C"), Some((6, EditKey::WordRight)));
+        assert_eq!(parse_edit_key(b"\x1b[1~"), Some((4, EditKey::Home)));
+        assert_eq!(parse_edit_key(b"\x1b[3~"), Some((4, EditKey::Del)));
+        assert_eq!(parse_edit_key(b"\x1b[200~"), Some((6, EditKey::Ignore)), "括号粘贴标记不许被当按键吃");
+        assert_eq!(parse_edit_key(b"\x1b[1;"), None, "半截序列继续等");
+        assert!(csi_body_pending(b"\x1b[1;") && esc_may_continue(b"\x1b[1;", 0), "半截 CSI 必须等续字节");
+        assert!(!esc_may_continue(b"\x1b[1;", 2), "两拍无续才放行");
+    }
+
+    #[test]
+    fn rename_editing_middle_insert_delete() {
+        let mut view = View::new();
+        view.renaming = true;
+        view.rename_buf.extend("AB中".bytes());
+        view.rename_pos = view.rename_buf.len();
+        apply_edit_key(&mut view, EditKey::Left);
+        assert_eq!(view.rename_pos, "AB".len(), "左移跨过一个宽字符");
+        apply_edit_key(&mut view, EditKey::Left);
+        assert_eq!(view.rename_pos, 1);
+        // 光标在 A|B 之间退格 → 删掉 A（del_before 自己完成删除并返回新位置）
+        assert_eq!(del_before(&mut view.rename_buf, view.rename_pos), 0);
+        view.rename_pos = 0;
+        assert_eq!(String::from_utf8_lossy(&view.rename_buf).as_ref(), "B中");
+        view.rename_buf.insert(0, b'X'); // X|B中
+        assert_eq!(String::from_utf8_lossy(&view.rename_buf).as_ref(), "XB中");
+        apply_edit_key(&mut view, EditKey::End);
+        assert_eq!(view.rename_pos, view.rename_buf.len());
+        // Del 删光标后面的字（宽字符整删）
+        let before = view.rename_buf.clone();
+        apply_edit_key(&mut view, EditKey::Left);
+        apply_edit_key(&mut view, EditKey::Del);
+        assert_eq!(String::from_utf8_lossy(&view.rename_buf).as_ref(), "XB", "Del 删掉整字 {before:?}");
     }
 
     #[test]

@@ -120,8 +120,21 @@ def s5(fd, drain, open_rename, D):
     return b"HELLO" in data and b"<64;34;9M" in data
 
 
+def s6(fd, drain, open_rename, D):
+    # 方向键不再退出弹窗，光标可移动、可在中间插入：AB →左移→ C →Home→ Z = ZACB
+    open_rename()
+    os.write(fd, b"AB"); drain(0.3)
+    os.write(fd, b"\x1b[D"); drain(0.3)          # Left
+    os.write(fd, b"C"); drain(0.3)
+    os.write(fd, b"\x1b[H"); drain(0.3)          # Home
+    os.write(fd, b"Z"); drain(0.3)
+    os.write(fd, b"\r"); drain(1.2)
+    return json.load(open(f"{D}/layout.json"))["tabs"][0].get("manual_name") == "ZACB"
+
+
 scenario("split_esc", s1)
 scenario("esc_still_cancels", s2)
 scenario("no_1003l_steady", s3)
 scenario("click_switch", s4)
 scenario("pane_scroll_forwarded", s5)
+scenario("arrow_edit", s6)
