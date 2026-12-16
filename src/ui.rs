@@ -257,9 +257,11 @@ pub fn run(mut sock: std::os::unix::net::UnixStream, screen: String) -> Result<(
             use crossterm::QueueableCommand;
             let _ = term.backend_mut().queue(Hide);
         }
-        // 菜单关了必须显式关 1003：只停写入不会退出已开的 any-motion，之后鼠标每动
-        // 一下都灌一串 SGR 序列（改名态的断包 ESC 弹药源，也白喂 pane）。
-        let motion = if view.menu.is_some() { "\x1b[?1003h" } else { "\x1b[?1003l" };
+        // 注意：这里绝不能稳态写 ?1003l——部分终端会把模式关闭当「退掉鼠标上报」处理，
+        // 每帧一条 = 全盘鼠标死（用户实测：卡片点不动、pane 滚不动）。菜单关闭的
+        // any-motion 残留不在这里治，靠改名/向导态的 ESC 断包守卫兜住输入。hover 用
+        // 1002 的按钮拖拽上报也能刷，不依赖 1003。
+        let motion = if view.menu.is_some() { "\x1b[?1003h" } else { "" };
         let _ = write!(term.backend_mut(), "\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h{motion}");
         let _ = term.backend_mut().flush();
         let now = term_size();

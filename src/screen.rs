@@ -219,3 +219,15 @@ mod tests {
             assert!(wide.is_empty(), "这些行超出目标宽度: {wide:?}");
         }
 }
+
+#[cfg(test)]
+mod mouse_tests {
+    use super::frame;
+    #[test]
+    fn frame_reports_mouse_mode_after_1000h() {
+        let mut p = vt100::Parser::new(30, 100, 0);
+        p.process(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        let (_, _, _, mouse) = frame(p.screen(), 100, 30);
+        assert!(mouse, "pane 开上报后 frame 必须带 mouse=true");
+    }
+}
