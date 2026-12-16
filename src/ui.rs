@@ -1504,13 +1504,20 @@ fn task_header(view: &View) -> String {
 }
 
 /// 顶部系统状态：已用/总内存 + 1 分钟负载。
+/// 顶栏第一行：机器状态。汉字"系统"开头与"会话""任务"同格对齐；
+/// 负载带中文标签（用户反馈：⌁0.51 看不懂）。
 fn system_line() -> String {
     let (total_kb, avail_kb) = mem_kb();
     if total_kb == 0 {
-        return load_line();
+        return format!("系统  {}", load_line());
     }
     let used_kb = total_kb.saturating_sub(avail_kb);
-    format!("{:.1}G/{:.0}G  {}", used_kb as f64 / 1_048_576.0, total_kb as f64 / 1_048_576.0, load_line())
+    format!(
+        "系统 {:.1}G/{:.0}G  {}",
+        used_kb as f64 / 1_048_576.0,
+        total_kb as f64 / 1_048_576.0,
+        load_line()
+    )
 }
 
 fn load_line() -> String {
@@ -1518,7 +1525,7 @@ fn load_line() -> String {
         return String::new();
     };
     match text.split_whitespace().next() {
-        Some(load) => format!("⌁{load}"),
+        Some(load) => format!("负载 {load}"),
         None => String::new(),
     }
 }
@@ -2182,7 +2189,8 @@ mod tests {
             })
             .collect();
         eprintln!("── 侧栏实际渲染 ──\n{}\n────────────────", lines.join("\n"));
-        assert!(lines[0].contains('G') && lines[0].contains('⌁'), "第一行该有内存和负载: {:?}", lines[0]);
+        assert!(lines[0].contains('G') && lines[0].contains("负载"), "第一行该有内存和负载: {:?}", lines[0]);
+        assert!(lines[0].starts_with("系统"), "第一行汉字开头与二三行同格: {:?}", lines[0]);
         // × 在右上角：系统信息之后、紧贴 │。
         let l0 = lines[0].trim_end_matches('│').trim_end();
         assert!(l0.ends_with('×'), "× 该在行尾右上角: {:?}", lines[0]);
@@ -2466,7 +2474,8 @@ mod tests {
         assert_eq!(totals_line(&all), "会话 2  300M", "全活时只显一个数");
         // 顶部系统状态在 Linux 上必须真读得到数，不能是空串。
         let line = system_line();
-        assert!(line.contains('G') && line.contains('⌁'), "系统状态行: {line:?}");
+        assert!(line.contains('G') && line.contains("负载"), "系统状态行: {line:?}");
+        assert!(line.starts_with("系统"), "汉字开头: {line:?}");
     }
 
     #[test]
