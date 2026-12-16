@@ -257,7 +257,9 @@ pub fn run(mut sock: std::os::unix::net::UnixStream, screen: String) -> Result<(
             use crossterm::QueueableCommand;
             let _ = term.backend_mut().queue(Hide);
         }
-        let motion = if view.menu.is_some() { "\x1b[?1003h" } else { "" };
+        // 菜单关了必须显式关 1003：只停写入不会退出已开的 any-motion，之后鼠标每动
+        // 一下都灌一串 SGR 序列（改名态的断包 ESC 弹药源，也白喂 pane）。
+        let motion = if view.menu.is_some() { "\x1b[?1003h" } else { "\x1b[?1003l" };
         let _ = write!(term.backend_mut(), "\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h{motion}");
         let _ = term.backend_mut().flush();
         let now = term_size();
@@ -529,6 +531,9 @@ fn take_input(
                 pending.remove(0);
                 continue;
             }
+            if esc_may_continue(pending, stall) {
+                return Ok(false);
+            }
             // 按字节累积，Enter 时才转字符串：中文一个字的 3 字节不论怎么分批都丢不了。
             match pending.remove(0) {
                 0x1b => {
@@ -562,6 +567,9 @@ fn take_input(
                     }
                     pending.remove(0);
                     continue;
+                }
+                if esc_may_continue(pending, stall) {
+                    return Ok(false);
                 }
                 // 向导同 renaming：按字节累积，不靠时序。只认 Esc 撤整个向导。
                 match pending.remove(0) {
@@ -729,6 +737,13 @@ fn take_input(
             }
         }
     }
+}
+
+/// 断包在 ESC 处的鼠标序（"\x1b" / "\x1b[" 恰好是 read 边界收尾）：等两拍（约 30ms）看
+/// 后续字节再定性。裸 ESC 立刻按键会让改名/向导被误杀（用户报"右键改名没反应"：真网
+/// 络下 SGR 序列常在 ESC 后断包）；人手按 Esc 两拍内不会有续字节，取消仍生效。
+fn esc_may_continue(pending: &[u8], stall: u8) -> bool {
+    pending.first() == Some(&0x1b) && pending.len() < 3 && stall < 2
 }
 
 fn mouse_prefix(buf: &[u8]) -> bool {
@@ -2065,7 +2080,7 @@ fn fit(s: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply, copy_toast_rect, double_click_area, fit, is_double_click, memory_line, memory_text, shift_area, slice_row,
+        apply, copy_toast_rect, double_click_area, esc_may_continue, fit, is_double_click, memory_line, memory_text, shift_area, slice_row,
         mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast, render_help,
         sidebar, system_line, totals_line, word_range, Card, Paint, View,
         clear_cells, pop_utf8_char, resolve_tab_input, set_selection, task_detail_lines, task_header, task_panel, task_panel_rect, wiz_schedule,
@@ -2603,6 +2618,16 @@ mod tests {
         assert!(overlay_takes_key(b"\r", 0));
         assert!(!overlay_takes_key(b"\x1b[<0;5;5M", 0));
         assert!(!overlay_takes_key(b"", 5));
+    }
+
+    #[test]
+    fn split_esc_hold_rules() {
+        // 断包在 ESC 处的鼠标序：等两拍定性，不许立刻当按键杀改名态（用户报回归）。
+        assert!(esc_may_continue(b"\x1b", 0));
+        assert!(esc_may_continue(b"\x1b[", 1));
+        assert!(!esc_may_continue(b"\x1b", 2), "真 Esc 两拍无续字节照旧能退");
+        assert!(!esc_may_continue(b"\x1b[<35;1;1M", 0), "整段鼠标序由前一支守卫处理");
+        assert!(!esc_may_continue(b"a", 0));
     }
 
     #[test]
