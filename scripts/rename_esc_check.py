@@ -132,9 +132,20 @@ def s6(fd, drain, open_rename, D):
     return json.load(open(f"{D}/layout.json"))["tabs"][0].get("manual_name") == "ZACB"
 
 
+def s7(fd, drain, open_rename, D):
+    # 中文输入后终端真实光标（CUP 坐标）要落在字之后，不盖字。
+    # 终端 100x30：弹窗 rect x=26 y=12，输入行行号(1-based)=12+2+1=15；
+    # 「 名字 」宽 6 → 打「中文」后光标列 = 26+1(框)+6+4+1 = 38。
+    open_rename()
+    os.write(fd, "中文".encode())
+    out = drain(1.0)
+    return b"\x1b[15;38H" in out
+
+
 scenario("split_esc", s1)
 scenario("esc_still_cancels", s2)
 scenario("no_1003l_steady", s3)
 scenario("click_switch", s4)
 scenario("pane_scroll_forwarded", s5)
 scenario("arrow_edit", s6)
+scenario("caret_after_cjk", s7)

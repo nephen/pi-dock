@@ -1221,7 +1221,7 @@ fn rename_dialog(view: &View) -> Paragraph<'static> {
     let lines = vec![
         Line::from(Span::styled(format!(" 当前：{}", fit(&cur, cur_w())), Style::default().fg(Color::DarkGray))).style(bg),
         Line::from(vec![
-            Span::styled(" 名字 ", Style::default().fg(Color::Rgb(137, 180, 250)).add_modifier(Modifier::BOLD)),
+            Span::styled(RENAME_LABEL, Style::default().fg(Color::Rgb(137, 180, 250)).add_modifier(Modifier::BOLD)),
             Span::styled(lock_seg, Style::default().fg(Color::Rgb(100, 140, 200)).add_modifier(Modifier::BOLD)),
             Span::styled(buf, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
         ])
@@ -1240,12 +1240,18 @@ fn rename_dialog(view: &View) -> Paragraph<'static> {
     )
 }
 
+/// 改名输入行的标签。宽度和弹窗渲染共用同一个源——写死数字会差列（「 名字 」实宽 6，
+/// 之前按 5 算，光标正好盖在第一个字上，中文全宽时最显眼，用户报「没考虑中文」）。
+const RENAME_LABEL: &str = " 名字 ";
+
 fn rename_caret(view: &View, area: Rect) -> (u16, u16) {
     let rect = rename_rect(area.width, area.height);
-    // 输入行 = 框内第 2 行；「 名字 」宽 5 + 锁定段宽 + 光标前那段文字的显示宽。
-    let lock = if view.rename_prefix.is_empty() { 0 } else { unicode_width::UnicodeWidthStr::width(format!("{} · ", view.rename_prefix).as_str()) as u16 };
+    // 输入行 = 框内第 2 行；x = 框边 1 + 标签宽 + 锁定段宽 + 光标前文本宽（均按 ratatui
+    // 同源的 unicode 宽度，保证光标和格子而不是和终端字体一致）。
+    use unicode_width::UnicodeWidthStr;
+    let lock = if view.rename_prefix.is_empty() { 0 } else { UnicodeWidthStr::width(format!("{} · ", view.rename_prefix).as_str()) as u16 };
     let before = String::from_utf8_lossy(view.rename_buf.get(..view.rename_pos.min(view.rename_buf.len())).unwrap_or_default()).into_owned();
-    let x = rect.x + 1 + 5 + lock + unicode_width::UnicodeWidthStr::width(before.as_str()) as u16;
+    let x = rect.x + 1 + UnicodeWidthStr::width(RENAME_LABEL) as u16 + lock + UnicodeWidthStr::width(before.as_str()) as u16;
     (x.min(area.width.saturating_sub(1)), rect.y + 2)
 }
 
@@ -2904,8 +2910,40 @@ mod tests {
     }
 
     #[test]
-    fn csi_edit_keys_parse_and_move_cursor() {
-        assert_eq!(parse_edit_key(b"\x1b[D"), Some((3, EditKey::Left)));
+    fn rename_caret_matches_rendered_cells() {
+        // 光标列必须落在「格子」上：从渲染出的 buffer 找输入行里"岛"的实际列，
+        // 光标停在"千"后=该列。标签宽曾写死 5（实际 " 名字 "=6），中文全宽时正好盖字。
+        let mut view = View::new();
+        view.renaming = true;
+        view.rename_buf.extend("千岛".bytes());
+        view.rename_pos = "千".len();
+        let area = Rect::new(0, 0, 100, 30);
+        let rect = rename_rect(100, 30);
+        let mut buf = Buffer::empty(area);
+        rename_dialog(&view).render(rect, &mut buf);
+        let (cx, cy) = rename_caret(&view, area);
+        let row = rect.y + 2;
+        assert_eq!(cy, row, "光标要在输入行");
+        let island = (rect.x..rect.x + rect.width)
+            .find(|&x| buf[(x, row)].symbol() == "岛")
+            .expect("岛在输入行");
+        assert_eq!(cx, island, "光标应紧贴 千 之后");
+        // 光标移到行尾：停在 岛 之后一格
+        view.rename_pos = view.rename_buf.len();
+        assert_eq!(rename_caret(&view, area).0, island + 2);
+        // bot 锁定段：重渲染（带前缀），pos=0 光标要落在任务名第一字「千」所在列
+        view.rename_prefix = "xops".into();
+        view.rename_pos = 0;
+        let mut buf2 = Buffer::empty(area);
+        rename_dialog(&view).render(rect, &mut buf2);
+        let qian = (rect.x..rect.x + rect.width)
+            .find(|&x| buf2[(x, row)].symbol() == "千")
+            .expect("千在输入行");
+        assert_eq!(rename_caret(&view, area).0, qian, "锁定段后光标贴着任务名首字");
+    }
+
+    #[test]
+    fn csi_edit_keys_parse_and_move_cursor() {        assert_eq!(parse_edit_key(b"\x1b[D"), Some((3, EditKey::Left)));
         assert_eq!(parse_edit_key(b"\x1b[1;5C"), Some((6, EditKey::WordRight)));
         assert_eq!(parse_edit_key(b"\x1b[1~"), Some((4, EditKey::Home)));
         assert_eq!(parse_edit_key(b"\x1b[3~"), Some((4, EditKey::Del)));
