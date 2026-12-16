@@ -1536,7 +1536,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                 let Some(tab) = self.tabs.get(id) else {
                     // 未启动的 tab 也必须出现在侧栏，否则用户切不过去。
                     // shortcut: bot 钉名只作用于已启动 tab（靠 jsonl 里的会话原始 cwd）；
-                    // 未启动的只能吃上次保存的 auto_title，bot 会话那本来就是「π - <bot名>」。
+                    // 未启动的只能吃上次保存的 auto_title；旧存盘可能还是 π 格式，card_name 会剥前缀重拼。
                     let name = meta
                         .manual_name
                         .clone()
@@ -1560,7 +1560,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                         bot: false,
                         pinned: meta.pinned,
                         // 未启动 tab 没有 summary.cwd 可判 bot；其持久 auto_title 通常含
-                        // bot 名（π - <bot>），显示名匹配能兜住寻址。
+                        // bot 名（新格式尾段含 bot 名），显示名匹配能兜住寻址。
                         bot_name: String::new(),
                     });
                 };
@@ -1786,17 +1786,16 @@ mod tests {
         assert_eq!(bot_name("/x/y/bots/n/").as_deref(), Some("n"), "尾斜杠不影响");
         assert_eq!(bot_name("/root/.pi/agent/bots").as_deref(), None, "bots 目录本身不是 bot");
         let bots_cwd = "/root/.pi/agent/bots/pibot-dev";
-        // 语义改为兜底：有会话名 → π 格式赢，bot 钉名不再当显示名（用户追加任务）；
-        // cwd 用 tab 的（布局 /root），不是会话的 bot 目录（用户截图定调 - root）。
+        // 格式修订（用户 2026-12-16 拍板）：bot 卡尾段用 bot 名，不再用 tab cwd，也不带 π 前缀。
         assert_eq!(
             card_display_name(&None, "", "重写 herdr 会话坞", bots_cwd, "/root", true, 23),
-            "π - 重写 herdr 会话坞 - root",
-            "bot 卡有会话名时显 π 格式 + tab cwd"
+            "重写 herdr 会话坞 - pibot-dev",
+            "bot 卡尾段钉 bot 名，布局 cwd 是家目录也不省略"
         );
-        // 布局 cwd 空 → 退会话 cwd。
+        // 布局 cwd 空 → 退会话 cwd，bot 卡形态不变。
         assert_eq!(
             card_display_name(&None, "", "重写 herdr", bots_cwd, "", true, 23),
-            "π - 重写 herdr - pibot-dev"
+            "重写 herdr - pibot-dev"
         );
         // 无会话名无标题 → bot 名兜底。
         assert_eq!(card_display_name(&None, "", "", bots_cwd, bots_cwd, false, 23), "pibot-dev");
@@ -1804,28 +1803,32 @@ mod tests {
         assert_eq!(card_display_name(&Some("我的名字".into()), "", "会话名", bots_cwd, bots_cwd, true, 23), "我的名字");
         // 什么都没有 → id。
         assert_eq!(card_display_name(&None, "", "", "/root", "/root", false, 7), "7");
-        // 普通会话不受 bot 兜底影响（cwd 不在 bots 下）。
-        assert_eq!(card_display_name(&None, "", "千岛", "/root", "/root", true, 1), "π - 千岛 - root");
+        // 普通卡在家目录（本机 HOME=/root）省略尾段。
+        assert_eq!(card_display_name(&None, "", "千岛", "/root", "/root", true, 1), "千岛");
+        // 普通卡在非家目录留目录名尾段。
+        assert_eq!(card_display_name(&None, "", "千岛", "/data/proj", "/data/proj", true, 1), "千岛 - proj");
     }
 
     #[test]
-    fn card_name_unifies_to_pi_format_with_cwd_basename() {
-        // hook 报过 + 裸会话名 → 拼 π 格式，cwd 取传入值（不硬编码 root）。
-        assert_eq!(card_name("⠸ 安装 pi-dock", "重写 herdr", "/root", true).as_deref(), Some("π - 重写 herdr - root"));
-        assert_eq!(card_name("", "千岛", "/root/proj/x/", true).as_deref(), Some("π - 千岛 - x"), "尾斜杠不影响 basename");
-        // 无会话名 → 退回 OSC 标题原样（不拼 π 前缀，标题不是会话名）。
-        assert_eq!(card_name("⠸ 安装 pi-dock", "", "/root", true).as_deref(), Some("安装 pi-dock"));
-        // 非 hook：OSC 标题优先，π 格式透传。
-        assert_eq!(card_name("π - 千岛 - root", "千岛", "/root", false).as_deref(), Some("π - 千岛 - root"));
-        assert_eq!(card_name("⠸ 安装 pi-dock", "重写 herdr", "/root", false).as_deref(), Some("安装 pi-dock"));
-        // 非 hook 但 auto_title 是裸名兜底（== 会话名）→ 也拼 π 格式，两条路径收敛。
-        assert_eq!(card_name("重写 herdr", "重写 herdr", "/data/proj", false).as_deref(), Some("π - 重写 herdr - proj"));
+    fn card_name_tail_uses_bot_home_or_dir() {
+        // 三种尾段形态（用户 2026-12-16 拍板）：bot 名 / 家目录省略 / 目录名。
+        assert_eq!(card_name("⠸ 安装 pi-dock", "重写 herdr", "/root", Some("xops"), true).as_deref(), Some("重写 herdr - xops"));
+        assert_eq!(card_name("", "千岛", "/root", None, true).as_deref(), Some("千岛"), "家目录普通卡省略尾段");
+        assert_eq!(card_name("", "千岛", "/root/proj/x/", None, true).as_deref(), Some("千岛 - x"), "尾斜杠不影响 basename");
+        // 无会话名 → 退回 OSC 标题，家目录不拼尾段。
+        assert_eq!(card_name("⠸ 安装 pi-dock", "", "/root", None, true).as_deref(), Some("安装 pi-dock"));
+        // OSC 透传路径：「π - 」开头的标题剥前缀（连旧尾段）再拼新尾段。
+        assert_eq!(card_name("π - 千岛 - root", "千岛", "/root", None, false).as_deref(), Some("千岛"));
+        assert_eq!(card_name("π - 重写 herdr - xops", "", "/root", Some("xops"), false).as_deref(), Some("重写 herdr - xops"), "旧尾段是 bot 名也剥");
+        assert_eq!(card_name("⠸ 安装 pi-dock", "重写 herdr", "/root", None, false).as_deref(), Some("安装 pi-dock"));
+        // 非 hook 但 auto_title 是裸名兜底（== 会话名）→ 两条路径收敛同形态。
+        assert_eq!(card_name("重写 herdr", "重写 herdr", "/data/proj", None, false).as_deref(), Some("重写 herdr - proj"));
         // spinner 帧不拼进名字（useful_title 先剥）。
-        assert_eq!(card_name("", "⠸ 重写 herdr", "/root", true).as_deref(), Some("π - 重写 herdr - root"));
+        assert_eq!(card_name("", "⠸ 重写 herdr", "/root", None, true).as_deref(), Some("重写 herdr"));
         // shell 自设标题（与会话名不同、非 π 格式）不被误拼。
-        assert_eq!(card_name("vim notes.md", "重写 herdr", "/root", false).as_deref(), Some("vim notes.md"));
-        // cwd 为空 → 只拼 π - 名。
-        assert_eq!(card_name("", "千岛", "", true).as_deref(), Some("π - 千岛"));
+        assert_eq!(card_name("vim notes.md", "重写 herdr", "/root", None, false).as_deref(), Some("vim notes.md"));
+        // cwd 为空 → 只留任务名。
+        assert_eq!(card_name("", "千岛", "", None, true).as_deref(), Some("千岛"));
     }
 
     #[test]
@@ -1890,25 +1893,49 @@ fn merge_title(current: &str, incoming: &str) -> Option<String> {
     }
 }
 
-/// 卡片名：hook 报过会话时，jsonl 里的会话名比 OSC 标题靠谱（标题带 spinner）。
-/// 统一格式：当选中的是"裸会话名"（无 π 前缀）时，按 pi 自己终端标题的格式拼成
-/// 「π - <会话名> - <cwd  basename>」，让 hook 路径与 OSC 路径收敛到同一形态；
-/// 已是 π 格式的 OSC 标题、shell 自设标题原样透传。spinner 帧在 useful_title 里已剥。
-fn card_name(auto_title: &str, session_name: &str, cwd: &str, from_hook: bool) -> Option<String> {
+/// 剥掉旧 pi 终端标题 / 旧存盘标题的 π 格式前缀；OSC 透传路径先剥再拼（用户 2026-12-16 定调：
+/// 侧栏靠 🤖 徽标/state 区分身份，π 前缀纯浪费宽度）。
+fn strip_pi_prefix(p: &str) -> &str {
+    p.strip_prefix("π - ")
+        .or_else(|| p.strip_prefix("π-"))
+        .or_else(|| p.strip_prefix("pi - "))
+        .unwrap_or(p)
+}
+
+/// 家目录判定：普通 pi 卡在家目录省略尾段。HOME 运行时取；取不到当非家目录（退目录名尾段）。
+fn is_home_dir(cwd: &str) -> bool {
+    match std::env::var("HOME") {
+        Ok(h) => !h.is_empty() && h.trim_end_matches('/') == cwd.trim_end_matches('/'),
+        Err(_) => false,
+    }
+}
+
+/// 卡片名（用户 2026-12-16 格式修订定调）：bot 卡 =「<任务名> - <bot名>」；普通 pi 卡在家目录 =
+/// 「<任务名>」，其他目录 =「<任务名> - <目录名>」。hook 报过会话时 jsonl 会话名比 OSC 标题靠谱
+/// （标题带 spinner）；OSC 透传路径遇到「π - 」开头的标题先剥前缀（连同旧尾段）再拼；
+/// shell 自设标题（与会话名不同、非 π 格式）原样透传不拼尾段。spinner 帧在 useful_title 里已剥。
+fn card_name(auto_title: &str, session_name: &str, cwd: &str, bot: Option<&str>, from_hook: bool) -> Option<String> {
     let title = osc::useful_title(auto_title);
     let named = osc::useful_title(session_name);
     let pick = if from_hook { named.clone().or(title) } else { title.or(named.clone()) };
     pick.map(|p| {
-        let is_bare_session = named.as_deref() == Some(p.as_str())
-            && !p.starts_with("π - ")
-            && !p.starts_with("π-")
-            && !p.starts_with("pi - ");
-        if !is_bare_session {
+        let prefixed = p.starts_with("π - ") || p.starts_with("π-") || p.starts_with("pi - ");
+        if !from_hook && !prefixed && named.as_deref() != Some(p.as_str()) {
             return p;
         }
-        match cwd_basename(cwd) {
-            Some(base) => format!("π - {p} - {base}"),
-            None => format!("π - {p}"),
+        let base = if prefixed {
+            let r = strip_pi_prefix(&p);
+            // 旧 π 格式尾部自带一段「 - <旧尾段>」（目录名或 bot 名），剥掉防双拼。
+            match r.rsplit_once(" - ") {
+                Some((n, t)) if Some(t) == bot || Some(t) == cwd_basename(cwd).as_deref() => n.to_string(),
+                _ => r.to_string(),
+            }
+        } else {
+            p
+        };
+        match bot.map(|b| b.to_string()).or_else(|| if is_home_dir(cwd) { None } else { cwd_basename(cwd) }) {
+            Some(t) => format!("{base} - {t}"),
+            None => base,
         }
     })
 }
@@ -1919,9 +1946,8 @@ fn cwd_basename(cwd: &str) -> Option<String> {
     (!base.is_empty()).then(|| base.to_string())
 }
 
-/// 卡片显示名优先级链（用户追加任务 2026-12-16 定调）：manual_name > π 格式标题
-/// （会话名/OSC，沿用 card_name）> bot_name 仅作无会话名时兜底 > id。
-/// bot 布尔字段与 🤖 徽标独立看 bot_name，不随显示名降级受影响。
+/// 卡片显示名优先级链：manual_name > 新格式标题（会话名/OSC，沿用 card_name）>
+/// bot_name 仅作无会话名时兜底 > id。bot 布尔字段与 🤖 徽标独立看 bot_name，不受显示名影响。
 fn card_display_name(
     manual_name: &Option<String>,
     auto_title: &str,
@@ -1934,11 +1960,12 @@ fn card_display_name(
     // cwd 取**tab 的**（布局记录的 pane 起始目录，用户截图定调 - root）；
     // 布局没有才退会话 cwd（pi 标题同款来源）。
     let name_cwd = if layout_cwd.is_empty() { summary_cwd } else { layout_cwd };
+    let bot = bot_name(summary_cwd);
     manual_name
         .clone()
         .filter(|s| !s.is_empty())
-        .or_else(|| card_name(auto_title, session_name, name_cwd, from_hook))
-        .or_else(|| bot_name(summary_cwd))
+        .or_else(|| card_name(auto_title, session_name, name_cwd, bot.as_deref(), from_hook))
+        .or_else(|| bot)
         .unwrap_or_else(|| id.to_string())
 }
 

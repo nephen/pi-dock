@@ -178,7 +178,7 @@ pub fn resolve_card(cards: &[serde_json::Value], target: &str) -> Result<u64, St
         list.into_iter().filter_map(|c| c.get("id").and_then(|v| v.as_u64())).collect()
     };
     // 寻址四级优先（coordinator 定案）：bot 名精确 > 显示名精确 > bot 名子串 > 显示名子串。
-    // 显示名 π 化后 bot 名只存在于 bot_name 字段，派发流程 send <bot名> 靠前两/三级命中。
+    // 显示名去 π 化后尾段含 bot 名，但寻址仍优先 bot_name 字段（精确级 + 未启动卡兜底）。
     let exact_bot: Vec<_> = cards.iter().filter(|c| bot_name_of(c) == Some(target)).collect();
     if exact_bot.len() == 1 {
         return Ok(ids(exact_bot)[0]);
@@ -213,7 +213,7 @@ fn name_of(c: &serde_json::Value) -> Option<&str> {
     c.get("name").and_then(|n| n.as_str())
 }
 
-/// bot 目录名字段（仅 bot 卡非空）：显示名 π 化后，按 bot 名寻址靠它。
+/// bot 目录名字段（仅 bot 卡非空）：按 bot 名寻址的第一/二级靠它，显示名尾段只是人眼可读。
 fn bot_name_of(c: &serde_json::Value) -> Option<&str> {
     c.get("bot_name").and_then(|n| n.as_str()).filter(|s| !s.is_empty())
 }
@@ -639,7 +639,7 @@ mod cli_tests {
 
     #[test]
     fn resolve_prefers_bot_name_over_pi_display_name() {
-        // 显示名 π 化后 bot 名只存在于 bot_name 字段（coordinator 派发靠 send <bot名>）。
+        // fixture 用旧 π 格式存盘名：resolver 仍应先 hit bot_name 字段，再退显示名匹配。
         let c = vec![
             json!({"id": 29, "name": "π - Home Suggestions - root", "bot_name": "xops"}),
             json!({"id": 30, "name": "π - Home suggestions update - root", "bot_name": "gzh-ops"}),
