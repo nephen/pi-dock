@@ -1168,6 +1168,53 @@ fn clear_cells(buf: &mut ratatui::buffer::Buffer, rect: Rect) {
     }
 }
 
+fn rename_rect(cols: u16, rows: u16) -> Rect {
+    let w = cols.saturating_sub(8).clamp(30, 48).min(cols.max(10));
+    let h = if rows >= 7 { 5 } else { rows };
+    Rect::new((cols.saturating_sub(w)) / 2, (rows.saturating_sub(h)) / 2, w, h)
+}
+
+/// 改名弹窗：居中、带框、输入行+提示行。之前输入落在侧栏尾行，14 张卡时被挤出屏外，
+/// 用户看不到任何反馈（「右键改名没反应」）；弹窗在任意屏上都必须显眼。
+/// 弹窗内可放的「当前名」宽度（按终端尺寸现算，Paragraph 拿不到 area）。
+fn cur_w() -> usize {
+    let (cols, _) = term_size();
+    (rename_rect(cols, 30).width as usize).saturating_sub(9).max(4)
+}
+
+fn rename_dialog(view: &View) -> Paragraph<'static> {
+    let bg = Style::default().bg(Color::Rgb(24, 26, 40));
+    let buf = String::from_utf8_lossy(&view.rename_buf).into_owned();
+    let cur = view.cards.iter().find(|c| c.id == view.focused).map(|c| c.name.clone()).unwrap_or_default();
+    let lines = vec![
+        Line::from(Span::styled(format!(" 当前：{}", fit(&cur, cur_w())), Style::default().fg(Color::DarkGray))).style(bg),
+        Line::from(vec![
+            Span::styled(" 名字 ", Style::default().fg(Color::Rgb(137, 180, 250)).add_modifier(Modifier::BOLD)),
+            Span::styled(buf, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+        ])
+        .style(bg),
+        Line::from(Span::styled(
+            " Enter 确认 · Esc 取消 · 空名=恢复自动标题".to_string(),
+            Style::default().fg(Color::DarkGray),
+        ))
+        .style(bg),
+    ];
+    Paragraph::new(lines).block(
+        Block::bordered()
+            .title(format!(" 重命名 tab #{} ", view.focused))
+            .title_alignment(ratatui::layout::Alignment::Center)
+            .border_style(Style::default().fg(Color::Rgb(137, 180, 250))),
+    )
+}
+
+fn rename_caret(view: &View, area: Rect) -> (u16, u16) {
+    let rect = rename_rect(area.width, area.height);
+    let buf = String::from_utf8_lossy(&view.rename_buf).into_owned();
+    // 输入行 = 框内第 2 行；「 名字 」宽 5，再接已输宽度。钳到屏内。
+    let x = rect.x + 1 + 5 + unicode_width::UnicodeWidthStr::width(buf.as_str()) as u16;
+    (x.min(area.width.saturating_sub(1)), rect.y + 2)
+}
+
 fn menu_hit(id: u64, x: u16, y: u16, width: u16, column: u16, row: u16) -> Option<(u64, u8)> {
     if column < x || column >= x + width {
         return None;
@@ -1381,6 +1428,12 @@ fn draw(f: &mut ratatui::Frame, view: &mut View) {
         clear_cells(f.buffer_mut(), rect);
         f.render_widget(tab_menu(view.menu_hover, rect.width, pinned), rect);
     }
+    if view.renaming {
+        // 改名弹窗盖在其他浮层之上：输入态必须最显眼。
+        let rect = rename_rect(area.width, area.height);
+        clear_cells(f.buffer_mut(), rect);
+        f.render_widget(rename_dialog(view), rect);
+    }
     if !view.status.is_empty() && view.status_at.is_some_and(|at| at.elapsed() < COPY_TOAST_SECS) {
         // 基准是 pane 内容区，不是整个终端：herdr 用的是 layout.pane_surface，
         // 拿整屏宽算居中会被左侧侧栏挤偏。
@@ -1406,15 +1459,8 @@ fn draw(f: &mut ratatui::Frame, view: &mut View) {
         let col = rect.x + 2 + unicode_width::UnicodeWidthStr::width(wiz_prompt(view.task_wiz)) as u16 + 1 + unicode_width::UnicodeWidthStr::width(buf.as_str()) as u16;
         f.set_cursor_position((col.min(area.width.saturating_sub(1)), wiz_row.min(area.height.saturating_sub(1))));
     } else if view.renaming {
-        // 改名行在侧栏卡片块之后：行号算法与 sidebar() 渲染同步。
-        let limit = area.height.saturating_sub(1) as usize;
-        let visible = (limit.saturating_sub(HEADER_ROWS) / CARD_ROWS).min(view.cards.len().saturating_sub(view.scroll as usize));
-        let row = (HEADER_ROWS + visible * CARD_ROWS) as u16;
-        if row < area.height.saturating_sub(1) {
-            let buf = String::from_utf8_lossy(&view.rename_buf).into_owned();
-            let col = 6 + unicode_width::UnicodeWidthStr::width(buf.as_str()) as u16;
-            f.set_cursor_position((col.min(area.width.saturating_sub(1)), row));
-        }
+        let (x, y) = rename_caret(view, area);
+        f.set_cursor_position((x, y));
     } else if !view.rows.is_empty() && !view.help {
         let x = pane.x + view.cursor[0].min(pane.width.saturating_sub(1));
         let y = pane.y + view.cursor[1].min(pane.height.saturating_sub(1));
@@ -1490,9 +1536,7 @@ fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
         lines.push(side_line(&format!("  {}", card.summary), sub, text_w));
         lines.push(side_line("", Style::default(), text_w));
     }
-    if view.renaming && lines.len() < limit {
-        lines.push(side_line(&format!("改名: {}", if view.rename_buf.is_empty() { "（Enter 确认 / Esc 取消）".to_string() } else { String::from_utf8_lossy(&view.rename_buf).into_owned() }), Style::default(), text_w));
-    }
+    // 改名不再有侧栏尾行：改叫弹窗 rename_dialog（见 draw）。
     // 底部固定一行「快捷键」入口。点击区（侧栏最后一行）一直都在，文字被我那次
     // 排版改动顺手删掉了 —— 能点但看不见，等于没有。先补满空白再压上这一行，
     // 保证它始终贴着侧栏底边。更新提示行贴在它上面一行（用户指定底部位置）。
@@ -2082,7 +2126,7 @@ fn fit(s: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply, copy_toast_rect, double_click_area, esc_may_continue, fit, is_double_click, memory_line, memory_text, shift_area, slice_row,
+        apply, copy_toast_rect, double_click_area, esc_may_continue, fit, is_double_click, memory_line, memory_text, rename_caret, rename_dialog, rename_rect, shift_area, slice_row,
         mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast, render_help,
         sidebar, system_line, totals_line, word_range, Card, Paint, View,
         clear_cells, pop_utf8_char, resolve_tab_input, set_selection, task_detail_lines, task_header, task_panel, task_panel_rect, wiz_schedule,
@@ -2620,6 +2664,22 @@ mod tests {
         assert!(overlay_takes_key(b"\r", 0));
         assert!(!overlay_takes_key(b"\x1b[<0;5;5M", 0));
         assert!(!overlay_takes_key(b"", 5));
+    }
+
+    #[test]
+    fn rename_dialog_renders_centered_with_input() {
+        let mut view = View::new();
+        view.renaming = true;
+        view.focused = 33;
+        view.rename_buf.extend("新名字".bytes());
+        let rect = rename_rect(100, 30);
+        assert_eq!((rect.width, rect.height), (48, 5));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 100, 30));
+        rename_dialog(&view).render(rect, &mut buf);
+        let txt: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(txt.contains("重命名") && txt.contains("新名字") && txt.contains("Enter"), "弹窗内容: {txt}");
+        let (cx, _) = rename_caret(&view, Rect::new(0, 0, 100, 30));
+        assert!(cx > rect.x && cx < rect.x + rect.width, "光标在框内");
     }
 
     #[test]
