@@ -46,6 +46,8 @@ struct View {
     /// 选区文本快照：高亮锚在屏幕坐标上，pane 内容一滚动就错位——
     /// 新帧到达时重抽选区文本比对，变了就清高亮（用户反馈：滚动后高亮盖错字）。
     selection_text: String,
+    /// 启动后台查版结果：有新版时侧栏底部提示行内容（如 v0.1.2.44）。
+    update_hint: Option<String>,
     /// 复制结果的提示，几秒后自动消失。
     status: String,
     status_at: Option<std::time::Instant>,
@@ -99,6 +101,7 @@ impl View {
             status_ok: true,
             selection: None,
             selection_text: String::new(),
+            update_hint: None,
             status: String::new(),
             status_at: None,
             renaming: false,
@@ -160,6 +163,29 @@ pub fn run(mut sock: std::os::unix::net::UnixStream, screen: String) -> Result<(
     let mut term = Terminal::new(backend).map_err(|e| e.to_string())?;
     TOOK_OVER.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut view = View::new();
+    // 启动查新版：后台线程，缓存优先（TTL 6h），网络失败静默——离线/墙都不吵用户。
+    let (utx, urx) = std::sync::mpsc::channel::<String>();
+    {
+        let dir = crate::dock_dir();
+        std::thread::spawn(move || {
+            let current = env!("CARGO_PKG_VERSION");
+            let now = crate::tasks::now_ms();
+            if let Some((at, latest)) = crate::update::read_check_cache(&dir) {
+                if crate::update::check_cache_fresh(at, now) {
+                    if crate::update::version_newer(&latest, current) {
+                        let _ = utx.send(latest);
+                    }
+                    return;
+                }
+            }
+            if let Ok(tag) = crate::update::latest_tag() {
+                crate::update::write_check_cache(&dir, &tag);
+                if crate::update::version_newer(&tag, current) {
+                    let _ = utx.send(tag);
+                }
+            }
+        });
+    }
     // 第一条消息就要用 pane 宽度（扣掉侧栏）并带上屏幕名。
     // 之前先发 attach（终端全宽）再发 resize，PTY 会在同一帧里被撑大又缩回。
     let screen_name = screen;
@@ -194,6 +220,9 @@ pub fn run(mut sock: std::os::unix::net::UnixStream, screen: String) -> Result<(
     set_nonblocking(std::io::stdin().as_raw_fd());
     while !quit {
         read_sock(&mut sock, &mut view);
+        if let Ok(tag) = urx.try_recv() {
+            view.update_hint = Some(tag);
+        }
         if view.daemon_gone {
             view.daemon_gone = false;
             match reopen() {
@@ -332,7 +361,7 @@ fn on_mouse(
                         }
                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if on_sidebar => {
                             let height = term.size().map(|s| s.height).unwrap_or(24);
-                            let max = max_scroll(view.cards.len(), height);
+                            let max = max_scroll(view.cards.len(), height, if view.update_hint.is_some() { 1 } else { 0 });
                             view.scroll = if matches!(m.kind, MouseEventKind::ScrollUp) {
                                 view.scroll.saturating_sub(1)
                             } else {
@@ -1376,8 +1405,8 @@ fn draw(f: &mut ratatui::Frame, view: &mut View) {
     }
 }
 
-fn max_scroll(cards: usize, height: u16) -> u16 {
-    let visible = (height as usize).saturating_sub(HEADER_ROWS + 1) / CARD_ROWS;
+fn max_scroll(cards: usize, height: u16, extra_bottom: usize) -> u16 {
+    let visible = (height as usize).saturating_sub(HEADER_ROWS + 1 + extra_bottom) / CARD_ROWS;
     cards.saturating_sub(visible.max(1)) as u16
 }
 
@@ -1402,8 +1431,10 @@ fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
         side_line(&"-".repeat(text_w), Style::default().fg(muted), text_w),
     ];
     let start = view.scroll as usize;
+    // 底部更新提示行占一行，卡片循环要给它让位（不然快捷键行被顶出屏）。
+    let reserved = if view.update_hint.is_some() { 1 } else { 0 };
     for card in view.cards.iter().skip(start) {
-        if lines.len() + CARD_ROWS > limit {
+        if lines.len() + CARD_ROWS > limit - reserved {
             break;
         }
         let on = card.id == view.focused;
@@ -1447,9 +1478,17 @@ fn sidebar(view: &View, width: u16, height: u16) -> Paragraph<'static> {
     }
     // 底部固定一行「快捷键」入口。点击区（侧栏最后一行）一直都在，文字被我那次
     // 排版改动顺手删掉了 —— 能点但看不见，等于没有。先补满空白再压上这一行，
-    // 保证它始终贴着侧栏底边。
-    while lines.len() < limit {
+    // 保证它始终贴着侧栏底边。更新提示行贴在它上面一行（用户指定底部位置）。
+    let bottom = if view.update_hint.is_some() { limit.saturating_sub(1) } else { limit };
+    while lines.len() < bottom {
         lines.push(side_line("", Style::default(), text_w));
+    }
+    if let Some(h) = &view.update_hint {
+        lines.push(side_line(
+            &format!("↑ 新版本 {h} · 可更新"),
+            Style::default().fg(Color::Rgb(249, 226, 175)),
+            text_w,
+        ));
     }
     lines.push(side_line("快捷键", Style::default().fg(muted), text_w));
     Paragraph::new(lines)
@@ -2238,6 +2277,36 @@ mod tests {
         assert!(name0.contains("🤖") && name0.contains("pi-dock-dev"), "bot 卡该有标记: {name0:?}");
         assert_eq!(name0.matches('│').count(), 1, "右边框不能被顶出第二根: {name0:?}");
         assert!(!row(9).contains('🤖'), "普通卡不该带标记");
+    }
+
+    /// 更新提示行：压在快捷键行上面，卡片多时也不把快捷键顶出屏。
+    #[test]
+    fn update_hint_sits_above_shortcuts_without_pushing_them_off() {
+        let mut view = View::new();
+        view.cards = (1..=6u64)
+            .map(|i| Card { id: i, name: format!("t{i}"), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 10, bot: false, pinned: false })
+            .collect();
+        view.update_hint = Some("v9.9.9".into());
+        let area = Rect::new(0, 0, 30, 15);
+        let mut buf = Buffer::empty(area);
+        sidebar(&view, 30, 15).render(area, &mut buf);
+        let row = |r: u16| {
+            let mut s = String::new();
+            let mut col = 0u16;
+            while col < 30 {
+                let sym = buf[(col, r)].symbol();
+                col += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                s.push_str(sym);
+            }
+            s.trim_end().to_string()
+        };
+        assert!(row(14).trim_start().starts_with("快捷键"), "最后一行还得是快捷键: {:?}", row(14));
+        assert!(row(13).contains("新版本 v9.9.9") && row(13).contains("可更新"), "倒数第二行是更新提示: {:?}", row(13));
+        // 无提示时快捷键行位置不变
+        view.update_hint = None;
+        let mut buf2 = Buffer::empty(area);
+        sidebar(&view, 30, 15).render(area, &mut buf2);
+        assert!(row(14).trim_start().starts_with("快捷键"));
     }
 
     #[test]

@@ -324,6 +324,72 @@ fn print_ack(ack: &serde_json::Value) -> Result<(), String> {
     }
 }
 
+/// 版本比较：剥 v 前缀，`.` 与 `+` 统一当段分隔（tag v0.1.2.43 vs Cargo 0.1.2+43 同值），逐段数值比。
+pub fn version_newer(latest: &str, current: &str) -> bool {
+    let parse = |s: &str| -> Vec<u64> {
+        s.trim()
+            .trim_start_matches('v')
+            .split(|c| c == '.' || c == '+')
+            .filter_map(|p| p.parse::<u64>().ok())
+            .collect()
+    };
+    let (a, b) = (parse(latest), parse(current));
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+/// 启动查版缓存：TTL 内不重复打网络（每次开界面都查太勤）。
+const CHECK_TTL_MS: u64 = 6 * 3_600_000;
+pub const CHECK_CACHE_NAME: &str = "update-check.json";
+
+pub fn read_check_cache(dir: &std::path::Path) -> Option<(u64, String)> {
+    let text = std::fs::read_to_string(dir.join(CHECK_CACHE_NAME)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let at = v.get("at_ms").and_then(|x| x.as_u64())?;
+    let latest = v.get("latest").and_then(|x| x.as_str())?.to_string();
+    Some((at, latest))
+}
+
+pub fn write_check_cache(dir: &std::path::Path, latest: &str) {
+    let v = serde_json::json!({ "at_ms": crate::tasks::now_ms(), "latest": latest });
+    let _ = std::fs::write(dir.join(CHECK_CACHE_NAME), v.to_string());
+}
+
+pub fn check_cache_fresh(at_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(at_ms) < CHECK_TTL_MS
+}
+
+/// 查 GitHub 最新 tag：无凭据、短超时；失败由调用方静默跳过（离线/墙都不该吵用户）。
+pub fn latest_tag() -> Result<String, String> {
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--connect-timeout",
+        "4",
+        "--max-time",
+        "8",
+        &format!("https://api.github.com/repos/{REPO}/releases/latest"),
+    ]);
+    if let Some(proxy) = std::env::var_os("PI_DOCK_PROXY") {
+        cmd.arg("--proxy").arg(proxy);
+    }
+    let out = cmd.stdin(Stdio::null()).output().map_err(|e| format!("跑 curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("curl 退出 {}", out.status));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("解析: {e}"))?;
+    v.get("tag_name")
+        .and_then(|t| t.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "回包无 tag_name".into())
+}
+
 /// 正在跑的 tab——重启 daemon 会把它们的答案打断，必须先问用户。
 pub fn busy(cards: &[serde_json::Value]) -> Vec<String> {
     cards
@@ -548,6 +614,16 @@ mod cli_tests {
         assert!(resolve_card(&c, "nope").is_err());
         let dup = vec![json!({"id": 2, "name": "x"}), json!({"id": 5, "name": "x"})];
         assert!(resolve_card(&dup, "x").unwrap_err().contains("同名"));
+    }
+
+    #[test]
+    fn version_newer_compares_tag_and_cargo_forms() {
+        use super::version_newer;
+        assert!(version_newer("v0.1.2.43", "0.1.2+42"), "tag 四段 vs Cargo build 号");
+        assert!(!version_newer("v0.1.2.42", "0.1.2+43"), "旧于当前不该报新");
+        assert!(!version_newer("v0.1.2.43", "0.1.2+43"), "相等不报");
+        assert!(version_newer("v0.2.0.1", "0.1.9+99"), "高位段优先");
+        assert!(!version_newer("garbage", "0.1.2+43"), "解析不出段不报新");
     }
 
     #[test]
