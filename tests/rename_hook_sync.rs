@@ -1,5 +1,6 @@
-//! pi-dock 改名 → 同步推给 pane 内 hook（等价 /tabname）的链路钉。
-//! 假 hook 连接发 hello 注册写端，client 发 rename，hook 侧必须收到 pi_dock.rename。
+//! 改名同步的钉：只走会话 jsonl（和 pi.setSessionName 同款 session_info 行），
+//! hook 连接必须【收不到】任何推送——插件间零耦合是用户定案（89ed846 的
+//! pi_dock.rename 通道已按此删除）。
 
 mod common;
 
@@ -8,52 +9,49 @@ use std::io::{BufRead, BufReader};
 use std::time::Duration;
 
 #[test]
-fn rename_pushes_pi_dock_rename_to_hook() {
-    let d_dir = std::env::temp_dir().join(format!("pi-dock-it-renamesync-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d_dir);
-    std::fs::create_dir_all(&d_dir).unwrap();
-    let sess_pre = d_dir.join("s.jsonl");
-    std::fs::write(&sess_pre, "").unwrap();
+fn rename_syncs_via_session_file_only() {
+    let dir = std::env::temp_dir().join(format!("pi-dock-it-renamesync-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sess = dir.join("s.jsonl");
     std::fs::write(
-        d_dir.join("layout.json"),
-        format!(r#"{{"version":1,"next_id":2,"focused":1,"sidebar_visible":true,"sidebar_width":26,
-           "tabs":[{{"id":1,"cwd":"/tmp","session":"{}","manual_name":null,"auto_title":"","args":[]}}]}}"#, sess_pre.display()),
+        &sess,
+        "{\"type\":\"session_info\",\"id\":\"cc0011aa\",\"parentId\":null,\"name\":\"旧标签\"}\n",
     )
     .unwrap();
-    std::fs::write(&sess_pre, "{\"type\":\"session_info\",\"id\":\"cc0011aa\",\"parentId\":null,\"name\":\"旧标签\"}\n").unwrap();
-    let sess = d_dir.join("s.jsonl");
-    std::fs::write(&sess, "{\"type\":\"session_info\",\"id\":\"cc0011aa\",\"parentId\":null,\"name\":\"旧标签\"}\n").unwrap();
-    let d = Daemon::spawn(d_dir);
+    std::fs::write(
+        dir.join("layout.json"),
+        format!(
+            r#"{{"version":1,"next_id":2,"focused":1,"sidebar_visible":true,"sidebar_width":26,
+           "tabs":[{{"id":1,"cwd":"/tmp","session":"{}","manual_name":null,"auto_title":"","args":[]}}]}}"#,
+            sess.display()
+        ),
+    )
+    .unwrap();
+    let d = Daemon::spawn(dir);
 
-    // 假 hook：同用户 socket 边界，hello 不做进程树校验（与 task_fire 同级）。
+    // 假 hook 注册长驻连接：改名后它不该再收到任何 pi_dock.* 推送。
     let mut hook = d.connect();
     send(&mut hook, r#"{"method":"pi_dock.hook_hello","params":{"pane_id":"tab-1"}}"#);
-    std::thread::sleep(Duration::from_millis(400)); // 等 hello 登记进 hooks
+    std::thread::sleep(Duration::from_millis(400));
 
     let mut c = d.connect();
     send(&mut c, r#"{"op":"resize","cols":100,"rows":30}"#);
     send(&mut c, r#"{"op":"rename","name":"改名同步试验"}"#);
+    std::thread::sleep(Duration::from_millis(500));
 
-    // 盘上通用路：session jsonl 必须被追加同款 session_info（不吃 hook 版本坑）
-    std::thread::sleep(Duration::from_millis(300));
+    // ① 盘上：session_info 追加一条，接旧尾行。
     let jsonl = std::fs::read_to_string(&sess).unwrap();
-    assert!(jsonl.lines().count() == 2 && jsonl.contains("\"name\":\"改名同步试验\"") && jsonl.contains("cc0011aa"),
-            "jsonl 应追加一条接旧尾的 session_info: {jsonl}");
+    let lines: Vec<&str> = jsonl.lines().collect();
+    assert_eq!(lines.len(), 2, "应只追加一行: {jsonl}");
+    assert!(lines[1].contains("\"session_info\"") && lines[1].contains("改名同步试验") && lines[1].contains("cc0011aa"), "新行=同款条目: {}", lines[1]);
 
+    // ② hook 零耦合：改名之后连接上不许出现 pi_dock.rename。
     let mut reader = BufReader::new(hook.try_clone().unwrap());
-    reader.get_mut().set_read_timeout(Some(Duration::from_secs(4))).ok();
+    reader.get_mut().set_read_timeout(Some(Duration::from_millis(800))).ok();
     let mut got = String::new();
-    loop {
+    while reader.read_line(&mut got).is_ok() && !got.is_empty() {
+        assert!(!got.contains("pi_dock.rename"), "改名不该再推 hook（插件零耦合）: {got}");
         got.clear();
-        match reader.read_line(&mut got) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                if got.contains("pi_dock.rename") {
-                    assert!(got.contains("\"改名同步试验\""), "非 bot 卡应推全名: {got}");
-                    return;
-                }
-            }
-        }
     }
-    panic!("hook 没收到 pi_dock.rename——改名与 /tabname 断链");
 }
