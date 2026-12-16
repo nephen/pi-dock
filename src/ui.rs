@@ -1479,10 +1479,17 @@ fn memory_text(mb: u64) -> String {
 }
 
 /// 汇总行：已启动/总数 + 这些会话合计吃多少内存。左缘顶格，与卡片图标对齐。
+/// 全部存活时只显一个数（默认配置下分数几乎恒为 N/N，纯噪音，用户反馈）；
+/// 有未启动/拉失败的 tab 才显分数，一眼看出差几个。
 fn totals_line(view: &View) -> String {
     let started = view.cards.iter().filter(|c| c.memory_mb > 0).count();
     let total: u64 = view.cards.iter().map(|c| c.memory_mb).sum();
-    format!("会话 {started}/{}  {}", view.cards.len(), memory_text(total).trim())
+    let count = if started == view.cards.len() {
+        view.cards.len().to_string()
+    } else {
+        format!("{started}/{}", view.cards.len())
+    };
+    format!("会话 {count}  {}", memory_text(total).trim())
 }
 
 /// 任务行：侧栏第三行，点击开任务面板。以汉字"任务"开头与"会话"行同格对齐——
@@ -2450,6 +2457,13 @@ mod tests {
             Card { id: 2, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
         ];
         assert_eq!(totals_line(&view), "会话 1/2  300M");
+        // 全部存活时不显分数（噪音）：
+        let mut all = View::new();
+        all.cards = vec![
+            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 100, bot: false, pinned: false },
+            Card { id: 2, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 200, bot: false, pinned: false },
+        ];
+        assert_eq!(totals_line(&all), "会话 2  300M", "全活时只显一个数");
         // 顶部系统状态在 Linux 上必须真读得到数，不能是空串。
         let line = system_line();
         assert!(line.contains('G') && line.contains('⌁'), "系统状态行: {line:?}");
