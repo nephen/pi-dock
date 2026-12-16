@@ -1271,10 +1271,9 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                         tab.manual_name = if name.is_empty() { None } else { Some(name.clone()) };
                         self.dirty_layout = true;
                     }
-                    // 同步 pi 侧的 tab 名（等价 /tabname）：bot 卡剥掉锁定的「bot · 」前缀，
-                    // 会话名只存任务部分（pi-tab-title 约定如此，否则 π 链会拼双前缀）。
-                    // 清除手动名不回推（旧名无从恢复）；hook 没注册/断流都只影响同步，
-                    // 不影响卡片改名本身。
+                    // 改名同步会话名（bot 卡推/写的是剥掉前缀的任务名；清除手动名不动会话名）：① hook 活推送（运行中 pi 的标题立即刷新）；
+                    // ② 盘上直接追加 session_info（别的机器只要 daemon 升级到本版就生效，
+                    // 不吃 hook/重装的坑——用户报「其他机器 tabname 没改到位」）。
                     if !name.is_empty() {
                         let bot = self.tabs.get(&id).and_then(|t| bot_name(&t.summary.cwd));
                         if let Some(task) = session_rename_name(&name, bot.as_deref()) {
@@ -1282,6 +1281,17 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                                 let line = serde_json::json!({"method": "pi_dock.rename", "params": {"name": task}});
                                 if writeln!(h, "{line}").is_err() {
                                     self.hooks.remove(&id);
+                                }
+                            }
+                            let sp = self.layout.tabs.iter().find(|t| t.id == id).and_then(|t| t.session.clone());
+                            if let Some(sp) = sp.filter(|p| Path::new(p).is_file()) {
+                                if append_session_info(Path::new(&sp), &task).is_some() {
+                                    if let Some(tab) = self.tabs.get_mut(&id) {
+                                        tab.summary.session_name = task.clone();
+                                    }
+                                    self.log(&format!("tab #{id} 会话名落盘: {task}"));
+                                } else {
+                                    self.log(&format!("tab #{id} 会话名落盘失败（jsonl 尾部不可解/不可写）"));
                                 }
                             }
                         }
@@ -1769,7 +1779,7 @@ fn split_args(raw: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bot_name, card_display_name, card_name, hook_owns_session, is_descendant, merge_title, pane_id_to_tab, parent_of, peer_pid, seq_is_fresh, session_rename_name, shell_arg, shell_quote, split_args};
+    use super::{append_session_info, bot_name, card_display_name, card_name, hook_owns_session, is_descendant, last_entry_id, merge_title, pane_id_to_tab, parent_of, peer_pid, seq_is_fresh, session_rename_name, shell_arg, shell_quote, split_args};
     use crate::proto::{ClientMsg, Inbound};
 
     #[test]
@@ -1824,6 +1834,37 @@ mod tests {
         assert_eq!(merge_title("", "⠸ 安装 pi-dock 替代 herdr").as_deref(), Some("安装 pi-dock 替代 herdr"));
         assert_eq!(merge_title("安装 pi-dock 替代 herdr", "⠼ 安装 pi-dock 替代 herdr"), None, "spinner 帧不该写盘");
         assert_eq!(merge_title("旧名", "⠹ 新名").as_deref(), Some("新名"));
+    }
+
+    #[test]
+    fn append_session_info_matches_pi_entry_shape() {
+        let dir = std::env::temp_dir().join(format!("pi-dock-sinfo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("s.jsonl");
+        std::fs::write(&f, "{\"type\":\"session_info\",\"id\":\"aaaa1111\",\"parentId\":null,\"name\":\"旧名\"}\n").unwrap();
+        append_session_info(&f, " 新\n名 ").unwrap();
+        let all = std::fs::read_to_string(&f).unwrap();
+        let lines: Vec<&str> = all.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let v: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(v["type"], "session_info");
+        assert_eq!(v["parentId"], "aaaa1111", "父要接在末尾条目后");
+        assert_eq!(v["name"], "新 名", "换行洗掉+trim");
+        assert_eq!(v["id"].as_str().unwrap().len(), 8, "pi 同款 8 位 id");
+        assert!(v["timestamp"].as_str().unwrap().ends_with('Z'));
+        // 尾行是半截垃圾：跳过它接上一条有效 id
+        std::fs::write(&f, "{\"type\":\"x\",\"id\":\"bbbb2222\"}\n{\"broken\":").unwrap();
+        assert_eq!(last_entry_id(&f).as_deref(), Some("bbbb2222"));
+        append_session_info(&f, "n").unwrap();
+        let all2 = std::fs::read_to_string(&f).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(all2.lines().last().unwrap()).unwrap();
+        assert_eq!(v2["parentId"], "bbbb2222", "半截尾行被隔离成独立坏行，新行自成一行");
+        // 空名不写
+        let before = std::fs::read_to_string(&f).unwrap();
+        assert!(append_session_info(&f, "  ").is_none());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), before);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -2072,6 +2113,66 @@ fn card_display_name(
 fn bot_name(cwd: &str) -> Option<String> {
     let (parent, name) = cwd.trim_end_matches('/').rsplit_once('/')?;
     (parent.rsplit_once('/').map_or(parent, |(_, last)| last) == "bots").then(|| name.to_string())
+}
+
+/// 往会话 jsonl 追加一行 session_info，和 pi.setSessionName 落盘的同款形态——通用盘上同步：
+/// 不依赖 pane 里 hook 的版本、不需要 /reload，重开后的 pi、/resume 列表、手机会话列表立刻
+/// 看到新名；运行中 pi 的活标题由 hook 推送另行刷新（两边同值幂等，顺序无关）。
+/// shortcut: 取不到末尾条目 id 就不写（防孤条目断父链把名字藏进死分支）；要硬同步上文件锁。
+fn append_session_info(path: &Path, name: &str) -> Option<()> {
+    let name = name.replace(['\r', '\n'], " ").trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let parent = last_entry_id(path)?;
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let secs = (ms / 1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::gmtime_r(&secs, &mut tm) };
+    let id = format!("{:08x}", ((ms as u64) ^ ((std::process::id() as u64) << 32)) & 0xffff_ffff);
+    let line = serde_json::json!({
+        "type": "session_info",
+        "id": id,
+        "parentId": parent,
+        "timestamp": format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, ms % 1000),
+        "name": name,
+    });
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut f = fs::OpenOptions::new().read(true).append(true).open(path).ok()?;
+    // pi 半截写（文件末尾没换行）时直接追加会把两行 JSON 粘成双废——先补行尾。
+    if f.seek(SeekFrom::End(-1)).is_ok() {
+        let mut last = [0u8; 1];
+        if f.read(&mut last).unwrap_or(0) == 1 && last[0] != b'\n' {
+            f.write_all(b"\n").ok()?;
+        }
+    }
+    f.write_all(format!("{line}\n").as_bytes()).ok()?;
+    Some(())
+}
+
+/// 文件尾部找最后一条能解析出 id 的行（半截尾行解析失败自然跳过）。
+fn last_entry_id(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(65536))).ok()?;
+    let mut tail = Vec::new();
+    f.read_to_end(&mut tail).ok()?;
+    for line in tail.split(|b| *b == b'\n').rev() {
+        if line.len() < 12 {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) {
+            if let Some(id) = v.get("id").and_then(|i| i.as_str()) {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// pi-dock 改名同步给 pi 会话名（/tabname 那侧）时推什么：bot 卡剥掉锁定的
