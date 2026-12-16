@@ -1782,11 +1782,17 @@ mod tests {
         assert_eq!(bot_name("/x/y/bots/n/").as_deref(), Some("n"), "尾斜杠不影响");
         assert_eq!(bot_name("/root/.pi/agent/bots").as_deref(), None, "bots 目录本身不是 bot");
         let bots_cwd = "/root/.pi/agent/bots/pibot-dev";
-        // 语义改为兜底：有会话名 → π 格式赢，bot 钉名不再当显示名（用户追加任务）。
+        // 语义改为兜底：有会话名 → π 格式赢，bot 钉名不再当显示名（用户追加任务）；
+        // cwd 用 tab 的（布局 /root），不是会话的 bot 目录（用户截图定调 - root）。
         assert_eq!(
-            card_display_name(&None, "", "重写 herdr 会话坞", bots_cwd, bots_cwd, true, 23),
-            "π - 重写 herdr 会话坞 - pibot-dev",
-            "bot 卡有会话名时显 π 格式（cwd basename 是 bot 目录名，与 pi 自家标题同源）"
+            card_display_name(&None, "", "重写 herdr 会话坞", bots_cwd, "/root", true, 23),
+            "π - 重写 herdr 会话坞 - root",
+            "bot 卡有会话名时显 π 格式 + tab cwd"
+        );
+        // 布局 cwd 空 → 退会话 cwd。
+        assert_eq!(
+            card_display_name(&None, "", "重写 herdr", bots_cwd, "", true, 23),
+            "π - 重写 herdr - pibot-dev"
         );
         // 无会话名无标题 → bot 名兜底。
         assert_eq!(card_display_name(&None, "", "", bots_cwd, bots_cwd, false, 23), "pibot-dev");
@@ -1921,8 +1927,9 @@ fn card_display_name(
     from_hook: bool,
     id: u64,
 ) -> String {
-    // 拼 π 格式用会话自己的 cwd（pi 标题同款来源）；summary 还没读到就退回布局 cwd。
-    let name_cwd = if summary_cwd.is_empty() { layout_cwd } else { summary_cwd };
+    // cwd 取**tab 的**（布局记录的 pane 起始目录，用户截图定调 - root）；
+    // 布局没有才退会话 cwd（pi 标题同款来源）。
+    let name_cwd = if layout_cwd.is_empty() { summary_cwd } else { layout_cwd };
     manual_name
         .clone()
         .filter(|s| !s.is_empty())
