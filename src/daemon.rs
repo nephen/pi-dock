@@ -1562,12 +1562,14 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                     });
                 };
                 let pinned = bot_name(&tab.summary.cwd);
+                // 拼 π 格式用会话自己的 cwd（pi 标题同款来源）；summary 还没读到就退回布局 cwd。
+                let name_cwd = if tab.summary.cwd.is_empty() { &meta.cwd } else { &tab.summary.cwd };
                 let name = meta
                     .manual_name
                     .clone()
                     .filter(|s| !s.is_empty())
                     .or_else(|| pinned.clone())
-                    .or_else(|| card_name(&meta.auto_title, &tab.summary.session_name, tab.last_report.is_some()))
+                    .or_else(|| card_name(&meta.auto_title, &tab.summary.session_name, name_cwd, tab.last_report.is_some()))
                     .unwrap_or_else(|| id.to_string());
                 let summary = if tab.summary.last_user.is_empty() { "新会话".into() } else { tab.summary.last_user.clone() };
                 Some(Card {
@@ -1784,11 +1786,23 @@ mod tests {
     }
 
     #[test]
-    fn card_name_prefers_the_session_name_once_the_hook_talks() {
-        // OSC 标题带 spinner，jsonl 里的会话名不带。
-        assert_eq!(card_name("⠸ 安装 pi-dock", "重写 herdr", true).as_deref(), Some("重写 herdr"));
-        assert_eq!(card_name("⠸ 安装 pi-dock", "", true).as_deref(), Some("安装 pi-dock"));
-        assert_eq!(card_name("⠸ 安装 pi-dock", "重写 herdr", false).as_deref(), Some("安装 pi-dock"));
+    fn card_name_unifies_to_pi_format_with_cwd_basename() {
+        // hook 报过 + 裸会话名 → 拼 π 格式，cwd 取传入值（不硬编码 root）。
+        assert_eq!(card_name("⠸ 安装 pi-dock", "重写 herdr", "/root", true).as_deref(), Some("π - 重写 herdr - root"));
+        assert_eq!(card_name("", "千岛", "/root/proj/x/", true).as_deref(), Some("π - 千岛 - x"), "尾斜杠不影响 basename");
+        // 无会话名 → 退回 OSC 标题原样（不拼 π 前缀，标题不是会话名）。
+        assert_eq!(card_name("⠸ 安装 pi-dock", "", "/root", true).as_deref(), Some("安装 pi-dock"));
+        // 非 hook：OSC 标题优先，π 格式透传。
+        assert_eq!(card_name("π - 千岛 - root", "千岛", "/root", false).as_deref(), Some("π - 千岛 - root"));
+        assert_eq!(card_name("⠸ 安装 pi-dock", "重写 herdr", "/root", false).as_deref(), Some("安装 pi-dock"));
+        // 非 hook 但 auto_title 是裸名兜底（== 会话名）→ 也拼 π 格式，两条路径收敛。
+        assert_eq!(card_name("重写 herdr", "重写 herdr", "/data/proj", false).as_deref(), Some("π - 重写 herdr - proj"));
+        // spinner 帧不拼进名字（useful_title 先剥）。
+        assert_eq!(card_name("", "⠸ 重写 herdr", "/root", true).as_deref(), Some("π - 重写 herdr - root"));
+        // shell 自设标题（与会话名不同、非 π 格式）不被误拼。
+        assert_eq!(card_name("vim notes.md", "重写 herdr", "/root", false).as_deref(), Some("vim notes.md"));
+        // cwd 为空 → 只拼 π - 名。
+        assert_eq!(card_name("", "千岛", "", true).as_deref(), Some("π - 千岛"));
     }
 
     #[test]
@@ -1854,10 +1868,32 @@ fn merge_title(current: &str, incoming: &str) -> Option<String> {
 }
 
 /// 卡片名：hook 报过会话时，jsonl 里的会话名比 OSC 标题靠谱（标题带 spinner）。
-fn card_name(auto_title: &str, session_name: &str, from_hook: bool) -> Option<String> {
+/// 统一格式：当选中的是"裸会话名"（无 π 前缀）时，按 pi 自己终端标题的格式拼成
+/// 「π - <会话名> - <cwd  basename>」，让 hook 路径与 OSC 路径收敛到同一形态；
+/// 已是 π 格式的 OSC 标题、shell 自设标题原样透传。spinner 帧在 useful_title 里已剥。
+fn card_name(auto_title: &str, session_name: &str, cwd: &str, from_hook: bool) -> Option<String> {
     let title = osc::useful_title(auto_title);
     let named = osc::useful_title(session_name);
-    if from_hook { named.or(title) } else { title.or(named) }
+    let pick = if from_hook { named.clone().or(title) } else { title.or(named.clone()) };
+    pick.map(|p| {
+        let is_bare_session = named.as_deref() == Some(p.as_str())
+            && !p.starts_with("π - ")
+            && !p.starts_with("π-")
+            && !p.starts_with("pi - ");
+        if !is_bare_session {
+            return p;
+        }
+        match cwd_basename(cwd) {
+            Some(base) => format!("π - {p} - {base}"),
+            None => format!("π - {p}"),
+        }
+    })
+}
+
+/// cwd 的最后一段目录名（pi 终端标题里的 cwdBasename 同款）；根 "/" 或空串不给。
+fn cwd_basename(cwd: &str) -> Option<String> {
+    let base = cwd.trim_end_matches('/').rsplit('/').next()?;
+    (!base.is_empty()).then(|| base.to_string())
 }
 
 /// bot 会话的原始 cwd 是 ~/.pi/agent/bots/<name>（pi 把 bot 目录当工作目录）。卡片名
