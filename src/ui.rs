@@ -53,6 +53,10 @@ struct View {
     status_at: Option<std::time::Instant>,
     renaming: bool,
     rename_buf: Vec<u8>,
+    /// bot 卡改名的锁定前缀（bot 名）：只改 bot 后面的任务名，bot 身份不被改名抹掉。
+    /// 非 bot 卡恒空。daemon 的 bot_name/🤖 徽标字段本就独立于显示名，这里只是把前缀
+    /// 写回 manual_name，保住侧栏「bot · 任务」形态。
+    rename_prefix: String,
     menu: Option<(u64, u16, u16, u16)>,
     menu_hover: u8,
     /// 任务面板（Ctrl+b t / 点摘要行）：看/删/暂停/建，编辑=删重建。
@@ -106,6 +110,7 @@ impl View {
             status_at: None,
             renaming: false,
             rename_buf: Vec::new(),
+            rename_prefix: String::new(),
             menu: None,
             menu_hover: 0,
             task_panel: false,
@@ -315,8 +320,7 @@ fn on_mouse(
                             send(sock, &ClientMsg::Focus { id })?;
                             match item {
                                 0 => {
-                                    view.renaming = true;
-                                    view.rename_buf.clear();
+                                    begin_rename(view, id);
                                 }
                                 1 => {
                                     send(sock, &ClientMsg::Pin { id })?;
@@ -541,11 +545,14 @@ fn take_input(
                 0x1b => {
                     view.renaming = false;
                     view.rename_buf.clear();
+                    view.rename_prefix.clear();
                     pending.clear();
                 }
                 b'\n' | b'\r' => {
                     view.renaming = false;
-                    let name = String::from_utf8_lossy(std::mem::take(&mut view.rename_buf).as_slice()).into_owned();
+                    let task = String::from_utf8_lossy(std::mem::take(&mut view.rename_buf).as_slice()).into_owned();
+                    let name = compose_rename(&view.rename_prefix, &task);
+                    view.rename_prefix.clear();
                     pending.clear();
                     if apply_action(sock, term, view, Action::Wire(ClientMsg::Rename { name }))? {
                         return Ok(true);
@@ -986,8 +993,7 @@ fn prefix_action(view: &mut View, byte: u8) -> Option<Action> {
         }
         b'p' => Some(Action::Wire(ClientMsg::Focus { id: neighbor(view, -1) })),
         b',' => {
-            view.renaming = true;
-            view.rename_buf.clear();
+            begin_rename(view, view.focused);
             None
         }
         b'P' => {
@@ -1185,16 +1191,22 @@ fn cur_w() -> usize {
 fn rename_dialog(view: &View) -> Paragraph<'static> {
     let bg = Style::default().bg(Color::Rgb(24, 26, 40));
     let buf = String::from_utf8_lossy(&view.rename_buf).into_owned();
+    let (lock_seg, lock_hint) = if view.rename_prefix.is_empty() {
+        (String::new(), " Enter 确认 · Esc 取消 · 空名=恢复自动标题")
+    } else {
+        (format!("{} · ", view.rename_prefix), " Enter 确认 · Esc 取消 · bot 名前缀锁定")
+    };
     let cur = view.cards.iter().find(|c| c.id == view.focused).map(|c| c.name.clone()).unwrap_or_default();
     let lines = vec![
         Line::from(Span::styled(format!(" 当前：{}", fit(&cur, cur_w())), Style::default().fg(Color::DarkGray))).style(bg),
         Line::from(vec![
             Span::styled(" 名字 ", Style::default().fg(Color::Rgb(137, 180, 250)).add_modifier(Modifier::BOLD)),
+            Span::styled(lock_seg, Style::default().fg(Color::Rgb(100, 140, 200)).add_modifier(Modifier::BOLD)),
             Span::styled(buf, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
         ])
         .style(bg),
         Line::from(Span::styled(
-            " Enter 确认 · Esc 取消 · 空名=恢复自动标题".to_string(),
+            lock_hint.to_string(),
             Style::default().fg(Color::DarkGray),
         ))
         .style(bg),
@@ -1210,9 +1222,37 @@ fn rename_dialog(view: &View) -> Paragraph<'static> {
 fn rename_caret(view: &View, area: Rect) -> (u16, u16) {
     let rect = rename_rect(area.width, area.height);
     let buf = String::from_utf8_lossy(&view.rename_buf).into_owned();
-    // 输入行 = 框内第 2 行；「 名字 」宽 5，再接已输宽度。钳到屏内。
-    let x = rect.x + 1 + 5 + unicode_width::UnicodeWidthStr::width(buf.as_str()) as u16;
+    // 输入行 = 框内第 2 行；「 名字 」宽 5 + 锁定的 bot 前缀宽 + 已输宽度。钳到屏内。
+    let lock = if view.rename_prefix.is_empty() { 0 } else { unicode_width::UnicodeWidthStr::width(format!("{} · ", view.rename_prefix).as_str()) as u16 };
+    let x = rect.x + 1 + 5 + lock + unicode_width::UnicodeWidthStr::width(buf.as_str()) as u16;
     (x.min(area.width.saturating_sub(1)), rect.y + 2)
+}
+
+/// 打开改名：bot 卡锁住「bot名 · 」前缀，预填只给 bot 后面的任务名；普通卡无前缀。
+fn begin_rename(view: &mut View, id: u64) {
+    view.renaming = true;
+    view.rename_buf.clear();
+    view.rename_prefix.clear();
+    if let Some(card) = view.cards.iter().find(|c| c.id == id) {
+        if !card.bot_name.is_empty() {
+            view.rename_prefix = card.bot_name.clone();
+            let task = card.name.strip_prefix(&format!("{} · ", card.bot_name)).unwrap_or("");
+            view.rename_buf.extend(task.bytes());
+        }
+    }
+}
+
+/// 提交拼名：有 bot 前缀时把「bot · 任务名」整串存进 manual_name（任务清空就只留 bot 名）；
+/// 无前缀时空名=清除手动名（恢复自动标题）。
+fn compose_rename(prefix: &str, task: &str) -> String {
+    let task = task.trim();
+    if prefix.is_empty() {
+        return task.to_string();
+    }
+    if task.is_empty() {
+        return prefix.to_string();
+    }
+    format!("{prefix} · {task}")
 }
 
 fn menu_hit(id: u64, x: u16, y: u16, width: u16, column: u16, row: u16) -> Option<(u64, u8)> {
@@ -2126,7 +2166,7 @@ fn fit(s: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply, copy_toast_rect, double_click_area, esc_may_continue, fit, is_double_click, memory_line, memory_text, rename_caret, rename_dialog, rename_rect, shift_area, slice_row,
+        apply, begin_rename, compose_rename, copy_toast_rect, double_click_area, esc_may_continue, fit, is_double_click, memory_line, memory_text, rename_caret, rename_dialog, rename_rect, shift_area, slice_row,
         mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast, render_help,
         sidebar, system_line, totals_line, word_range, Card, Paint, View,
         clear_cells, pop_utf8_char, resolve_tab_input, set_selection, task_detail_lines, task_header, task_panel, task_panel_rect, wiz_schedule,
@@ -2664,6 +2704,34 @@ mod tests {
         assert!(overlay_takes_key(b"\r", 0));
         assert!(!overlay_takes_key(b"\x1b[<0;5;5M", 0));
         assert!(!overlay_takes_key(b"", 5));
+    }
+
+    fn bot_card() -> Card {
+        Card { id: 9, name: "xops · X 日更运营".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: true, pinned: false, bot_name: "xops".into() }
+    }
+
+    #[test]
+    fn bot_rename_locks_prefix_and_composes() {
+        let mut view = View::new();
+        view.cards = vec![bot_card()];
+        begin_rename(&mut view, 9);
+        assert_eq!(view.rename_prefix, "xops");
+        assert_eq!(String::from_utf8_lossy(&view.rename_buf).as_ref(), "X 日更运营", "预填只给 bot 后面的任务名");
+        // 编辑任务名后提交：整串带前缀落盘，bot 名不动
+        assert_eq!(compose_rename(&view.rename_prefix, " X 引流作战 "), "xops · X 引流作战");
+        // 任务名清空提交：只留 bot 名
+        assert_eq!(compose_rename(&view.rename_prefix, ""), "xops");
+        // 普通卡：无前缀，空名=清除手动名（恢复自动标题）
+        assert_eq!(compose_rename("", " 随便 "), "随便");
+        assert_eq!(compose_rename("", ""), "");
+        // 弹窗渲染：锁定段可见，光标在锁定段之后
+        view.renaming = true;
+        let mut buf = Buffer::empty(Rect::new(0, 0, 100, 30));
+        rename_dialog(&view).render(rename_rect(100, 30), &mut buf);
+        let txt: String = buf.content().iter().map(|c| c.symbol()).collect::<String>().replace(' ', "");
+        assert!(txt.contains("名字xops·X日更运营"), "锁定前缀+任务名同现: {txt}");
+        let (cx, _) = rename_caret(&view, Rect::new(0, 0, 100, 30));
+        assert!(cx > rename_rect(100, 30).x + 6, "光标要让开锁定段: {cx}");
     }
 
     #[test]
