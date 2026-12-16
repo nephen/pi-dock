@@ -1489,7 +1489,8 @@ fn totals_line(view: &View) -> String {
     } else {
         format!("{started}/{}", view.cards.len())
     };
-    format!("会话 {count}  {}", memory_text(total).trim())
+    // 分隔符与任务行统一用 ·（用户反馈）；3.9G 是全部会话进程树 RSS 合计，加"内存"标签。
+    format!("会话 {count} · 内存 {}", memory_text(total).trim())
 }
 
 /// 任务行：侧栏第三行，点击开任务面板。以汉字"任务"开头与"会话"行同格对齐——
@@ -1513,7 +1514,7 @@ fn system_line() -> String {
     }
     let used_kb = total_kb.saturating_sub(avail_kb);
     format!(
-        "系统 {:.1}G/{:.0}G  {}",
+        "系统 {:.1}G/{:.0}G · {}",
         used_kb as f64 / 1_048_576.0,
         total_kb as f64 / 1_048_576.0,
         load_line()
@@ -2464,14 +2465,14 @@ mod tests {
             Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 300, bot: false, pinned: false },
             Card { id: 2, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
         ];
-        assert_eq!(totals_line(&view), "会话 1/2  300M");
+        assert_eq!(totals_line(&view), "会话 1/2 · 内存 300M");
         // 全部存活时不显分数（噪音）：
         let mut all = View::new();
         all.cards = vec![
             Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 100, bot: false, pinned: false },
             Card { id: 2, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 200, bot: false, pinned: false },
         ];
-        assert_eq!(totals_line(&all), "会话 2  300M", "全活时只显一个数");
+        assert_eq!(totals_line(&all), "会话 2 · 内存 300M", "全活时只显一个数");
         // 顶部系统状态在 Linux 上必须真读得到数，不能是空串。
         let line = system_line();
         assert!(line.contains('G') && line.contains("负载"), "系统状态行: {line:?}");
