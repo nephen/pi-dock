@@ -1236,7 +1236,14 @@ fn begin_rename(view: &mut View, id: u64) {
     if let Some(card) = view.cards.iter().find(|c| c.id == id) {
         if !card.bot_name.is_empty() {
             view.rename_prefix = card.bot_name.clone();
-            let task = card.name.strip_prefix(&format!("{} · ", card.bot_name)).unwrap_or("");
+            // 旧名剥前缀预填；剥不到（bot 锁上线前存的裸名，如 'test'）就把整段旧名当任务名，
+            // 否则直接回车会把任务名洗没。名字本来就等于 bot 名时预填空（提交只留 bot 名）。
+            let sep = format!("{} · ", card.bot_name);
+            let task = match card.name.strip_prefix(&sep) {
+                Some(t) => t.to_string(),
+                None if card.name == card.bot_name => String::new(),
+                None => card.name.clone(),
+            };
             view.rename_buf.extend(task.bytes());
         }
     }
@@ -2717,14 +2724,7 @@ mod tests {
         begin_rename(&mut view, 9);
         assert_eq!(view.rename_prefix, "xops");
         assert_eq!(String::from_utf8_lossy(&view.rename_buf).as_ref(), "X 日更运营", "预填只给 bot 后面的任务名");
-        // 编辑任务名后提交：整串带前缀落盘，bot 名不动
-        assert_eq!(compose_rename(&view.rename_prefix, " X 引流作战 "), "xops · X 引流作战");
-        // 任务名清空提交：只留 bot 名
-        assert_eq!(compose_rename(&view.rename_prefix, ""), "xops");
-        // 普通卡：无前缀，空名=清除手动名（恢复自动标题）
-        assert_eq!(compose_rename("", " 随便 "), "随便");
-        assert_eq!(compose_rename("", ""), "");
-        // 弹窗渲染：锁定段可见，光标在锁定段之后
+        // 弹窗渲染：锁定段可见，光标让开锁定段
         view.renaming = true;
         let mut buf = Buffer::empty(Rect::new(0, 0, 100, 30));
         rename_dialog(&view).render(rename_rect(100, 30), &mut buf);
@@ -2732,6 +2732,22 @@ mod tests {
         assert!(txt.contains("名字xops·X日更运营"), "锁定前缀+任务名同现: {txt}");
         let (cx, _) = rename_caret(&view, Rect::new(0, 0, 100, 30));
         assert!(cx > rename_rect(100, 30).x + 6, "光标要让开锁定段: {cx}");
+        // 裸旧名（bot 锁上线前存的 manual_name 如 'test'）：整段当任务名预填，回车后拼回前缀
+        view.cards[0].name = "test".into();
+        begin_rename(&mut view, 9);
+        assert_eq!(String::from_utf8_lossy(&view.rename_buf).as_ref(), "test");
+        assert_eq!(compose_rename(&view.rename_prefix, "test"), "xops · test");
+        // 名字就是 bot 名：预填空，提交只留 bot
+        view.cards[0].name = "xops".into();
+        begin_rename(&mut view, 9);
+        assert!(view.rename_buf.is_empty(), "bot 名本身不重复进任务位");
+        // 编辑任务名后提交：整串带前缀落盘，bot 名不动
+        assert_eq!(compose_rename(&view.rename_prefix, " X 引流作战 "), "xops · X 引流作战");
+        // 任务名清空提交：只留 bot 名
+        assert_eq!(compose_rename(&view.rename_prefix, ""), "xops");
+        // 普通卡：无前缀，空名=清除手动名（恢复自动标题）
+        assert_eq!(compose_rename("", " 随便 "), "随便");
+        assert_eq!(compose_rename("", ""), "");
     }
 
     #[test]
