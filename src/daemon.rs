@@ -1559,6 +1559,9 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                         memory_mb: 0,
                         bot: false,
                         pinned: meta.pinned,
+                        // 未启动 tab 没有 summary.cwd 可判 bot；其持久 auto_title 通常含
+                        // bot 名（π - <bot>），显示名匹配能兜住寻址。
+                        bot_name: String::new(),
                     });
                 };
                 let pinned = bot_name(&tab.summary.cwd);
@@ -1582,6 +1585,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                     memory_mb: rss_of_tree(tab.pid) / 1024,
                     bot: pinned.is_some(),
                     pinned: meta.pinned,
+                    bot_name: pinned.unwrap_or_default(),
                 })
             })
             .collect()

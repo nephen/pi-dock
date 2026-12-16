@@ -177,6 +177,22 @@ pub fn resolve_card(cards: &[serde_json::Value], target: &str) -> Result<u64, St
     let ids = |list: Vec<&serde_json::Value>| -> Vec<u64> {
         list.into_iter().filter_map(|c| c.get("id").and_then(|v| v.as_u64())).collect()
     };
+    // 寻址四级优先（coordinator 定案）：bot 名精确 > 显示名精确 > bot 名子串 > 显示名子串。
+    // 显示名 π 化后 bot 名只存在于 bot_name 字段，派发流程 send <bot名> 靠前两/三级命中。
+    let exact_bot: Vec<_> = cards.iter().filter(|c| bot_name_of(c) == Some(target)).collect();
+    if exact_bot.len() == 1 {
+        return Ok(ids(exact_bot)[0]);
+    }
+    if exact_bot.len() > 1 {
+        return Err(format!("{target} 命中 {} 个同名 bot，用 id", exact_bot.len()));
+    }
+    let sub_bot: Vec<_> = cards.iter().filter(|c| bot_name_of(c).is_some_and(|n| n.contains(target))).collect();
+    if sub_bot.len() == 1 {
+        return Ok(ids(sub_bot)[0]);
+    }
+    if sub_bot.len() > 1 {
+        return Err(format!("{target} 匹配到 {} 个 bot 名，用 id 吧", sub_bot.len()));
+    }
     let exact: Vec<_> = cards.iter().filter(|c| hit(c) == Some(target)).collect();
     if exact.len() == 1 {
         return Ok(ids(exact)[0]);
@@ -195,6 +211,11 @@ pub fn resolve_card(cards: &[serde_json::Value], target: &str) -> Result<u64, St
 /// 卡片名字段（闭包写不了这个生命期，普通函数可以）。
 fn name_of(c: &serde_json::Value) -> Option<&str> {
     c.get("name").and_then(|n| n.as_str())
+}
+
+/// bot 目录名字段（仅 bot 卡非空）：显示名 π 化后，按 bot 名寻址靠它。
+fn bot_name_of(c: &serde_json::Value) -> Option<&str> {
+    c.get("bot_name").and_then(|n| n.as_str()).filter(|s| !s.is_empty())
 }
 
 /// `pi-dock send <tab-id|名字> <文本...>`：原样写进目标 PTY 并以回车提交。
@@ -606,7 +627,7 @@ mod cli_tests {
         let c = cards();
         assert_eq!(resolve_card(&c, "3"), Ok(3));
         assert_eq!(resolve_card(&c, " 3 "), Ok(3));
-        assert_eq!(resolve_card(&c, "pi-dock-dev"), Ok(1), "全等命中（bot 钉名后发 bot 名即命中）");
+        assert_eq!(resolve_card(&c, "pi-dock-dev"), Ok(1), "全等命中显示名（此 fixture 无 bot_name 字段）");
         assert_eq!(resolve_card(&c, "独立站"), Ok(8), "唯一子串");
         assert_eq!(resolve_card(&c, "7"), Err("没有 tab #7".into()));
         let err = resolve_card(&c, "ops").unwrap_err();
@@ -614,6 +635,23 @@ mod cli_tests {
         assert!(resolve_card(&c, "nope").is_err());
         let dup = vec![json!({"id": 2, "name": "x"}), json!({"id": 5, "name": "x"})];
         assert!(resolve_card(&dup, "x").unwrap_err().contains("同名"));
+    }
+
+    #[test]
+    fn resolve_prefers_bot_name_over_pi_display_name() {
+        // 显示名 π 化后 bot 名只存在于 bot_name 字段（coordinator 派发靠 send <bot名>）。
+        let c = vec![
+            json!({"id": 29, "name": "π - Home Suggestions - root", "bot_name": "xops"}),
+            json!({"id": 30, "name": "π - Home suggestions update - root", "bot_name": "gzh-ops"}),
+            json!({"id": 8, "name": "π - 独立站迁移方案 - root", "bot_name": ""}),
+        ];
+        assert_eq!(resolve_card(&c, "xops"), Ok(29), "bot 名精确");
+        assert_eq!(resolve_card(&c, "gzh-ops"), Ok(30));
+        assert_eq!(resolve_card(&c, "gzh"), Ok(30), "bot 名子串");
+        assert_eq!(resolve_card(&c, "迁移方案"), Ok(8), "显示名子串兜底");
+        assert_eq!(resolve_card(&c, "Home Suggestions"), Ok(29), "显示名子串也中");
+        let err = resolve_card(&c, "ops").unwrap_err();
+        assert!(err.contains("bot 名"), "bot 名子串歧义要明说: {err}");
     }
 
     #[test]

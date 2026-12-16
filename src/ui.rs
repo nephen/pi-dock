@@ -1205,8 +1205,8 @@ mod card_tests {
     fn click_row_maps_to_card() {
         let mut view = View::new();
         view.cards = vec![
-            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
-            Card { id: 5, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
+            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false, bot_name: String::new() },
+            Card { id: 5, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false, bot_name: String::new() },
         ];
         // 头四行是系统状态/会话/任务/分隔线，卡片从第 4 行开始，每张 5 行。
         assert_eq!(card_at(&view, 0), None);
@@ -2205,9 +2205,9 @@ mod tests {
     fn sidebar_renders_header_then_five_row_cards() {
         let mut view = View::new();
         view.cards = vec![
-            Card { id: 1, name: "重写 herdr".into(), state: "working".into(), model: "grok-4.7".into(), activity: "刚刚".into(), summary: "标签排版不好看".into(), memory_mb: 312, bot: false, pinned: false },
+            Card { id: 1, name: "重写 herdr".into(), state: "working".into(), model: "grok-4.7".into(), activity: "刚刚".into(), summary: "标签排版不好看".into(), memory_mb: 312, bot: false, pinned: false, bot_name: String::new() },
             // 未启动的 tab：daemon 给的 activity 是 "—"，"未启动"只出现在内存行一次。
-            Card { id: 2, name: "千岛".into(), state: "未启动".into(), model: String::new(), activity: "—".into(), summary: "上次说到第 2 句".into(), memory_mb: 0, bot: false, pinned: false },
+            Card { id: 2, name: "千岛".into(), state: "未启动".into(), model: String::new(), activity: "—".into(), summary: "上次说到第 2 句".into(), memory_mb: 0, bot: false, pinned: false, bot_name: String::new() },
         ];
         view.focused = 1;
         view.task_summary = "任务 2 · 下次 09:00".into();
@@ -2256,8 +2256,8 @@ mod tests {
     fn bot_card_gets_a_marker_without_breaking_the_rail() {
         let mut view = View::new();
         view.cards = vec![
-            Card { id: 1, name: "pi-dock-dev".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: true, pinned: false },
-            Card { id: 2, name: "千岛".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
+            Card { id: 1, name: "pi-dock-dev".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: true, pinned: false, bot_name: String::new() },
+            Card { id: 2, name: "千岛".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false, bot_name: String::new() },
         ];
         view.focused = 1;
         let area = Rect::new(0, 0, 24, 15);
@@ -2284,7 +2284,7 @@ mod tests {
     fn update_hint_sits_above_shortcuts_without_pushing_them_off() {
         let mut view = View::new();
         view.cards = (1..=6u64)
-            .map(|i| Card { id: i, name: format!("t{i}"), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 10, bot: false, pinned: false })
+            .map(|i| Card { id: i, name: format!("t{i}"), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 10, bot: false, pinned: false, bot_name: String::new() })
             .collect();
         view.update_hint = Some("v9.9.9".into());
         let area = Rect::new(0, 0, 30, 15);
@@ -2312,7 +2312,7 @@ mod tests {
     #[test]
     fn task_header_is_its_own_row() {
         let mut view = View::new();
-        view.cards = vec![Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false }];
+        view.cards = vec![Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false, bot_name: String::new() }];
         // 无任务：任务行显占位，会话行永不拼任务。
         assert_eq!(task_header(&view), "任务 无");
         assert!(!totals_line(&view).contains("任务"));
@@ -2327,8 +2327,8 @@ mod tests {
     fn wizard_parsers() {
         let mut view = View::new();
         view.cards = vec![
-            Card { id: 3, name: "letter-mp-ops".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: true, pinned: false },
-            Card { id: 8, name: "独立站迁移方案".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
+            Card { id: 3, name: "letter-mp-ops".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: true, pinned: false, bot_name: String::new() },
+            Card { id: 8, name: "独立站迁移方案".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false, bot_name: String::new() },
         ];
         assert_eq!(resolve_tab_input(&view, "3"), Ok(3));
         assert_eq!(resolve_tab_input(&view, "letter-mp-ops"), Ok(3), "bot 钉名即目标");
@@ -2412,7 +2412,7 @@ mod tests {
     fn task_detail_block_shows_full_message() {
         use crate::tasks::Task;
         let mut view = View::new();
-        view.cards = vec![Card { id: 3, name: "letter-mp-ops".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: true, pinned: false }];
+        view.cards = vec![Card { id: 3, name: "letter-mp-ops".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: true, pinned: false, bot_name: String::new() }];
         view.task_panel = true;
         view.task_detail = true;
         view.tasks = vec![Task {
@@ -2449,8 +2449,8 @@ mod tests {
     fn pinned_card_gets_star_and_menu_has_pin_row() {
         let mut view = View::new();
         view.cards = vec![
-            Card { id: 1, name: "重要会话".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: true },
-            Card { id: 2, name: "普通".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
+            Card { id: 1, name: "重要会话".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: true, bot_name: String::new() },
+            Card { id: 2, name: "普通".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false, bot_name: String::new() },
         ];
         view.focused = 1;
         let area = Rect::new(0, 0, 24, 15);
@@ -2531,15 +2531,15 @@ mod tests {
         assert_eq!(memory_text(2048), " 2.0G");
         let mut view = View::new();
         view.cards = vec![
-            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 300, bot: false, pinned: false },
-            Card { id: 2, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false },
+            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 300, bot: false, pinned: false, bot_name: String::new() },
+            Card { id: 2, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false, bot_name: String::new() },
         ];
         assert_eq!(totals_line(&view), "会话 1/2 · 内存 300M");
         // 全部存活时不显分数（噪音）：
         let mut all = View::new();
         all.cards = vec![
-            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 100, bot: false, pinned: false },
-            Card { id: 2, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 200, bot: false, pinned: false },
+            Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 100, bot: false, pinned: false, bot_name: String::new() },
+            Card { id: 2, name: "b".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 200, bot: false, pinned: false, bot_name: String::new() },
         ];
         assert_eq!(totals_line(&all), "会话 2 · 内存 300M", "全活时只显一个数");
         // 顶部系统状态在 Linux 上必须真读得到数，不能是空串。

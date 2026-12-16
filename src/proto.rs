@@ -28,6 +28,10 @@ pub struct Card {
     /// 置顶标记（★）；旧 daemon 不发，默认 false。
     #[serde(default)]
     pub pinned: bool,
+    /// bot 目录名（仅 bot 卡有值）：显示名 π 化后 CLI 按 bot 名寻址靠它
+    /// （coordinator 派发流程依赖 send <bot名>）；显示不用它。旧 daemon 不发默认空。
+    #[serde(default)]
+    pub bot_name: String,
     pub name: String,
     pub state: String,
     pub model: String,
