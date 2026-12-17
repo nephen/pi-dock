@@ -24,6 +24,10 @@ pub struct Task {
     /// 每天本地时刻 "HH:MM"。
     #[serde(default)]
     pub at: Option<String>,
+    /// 选中日 "w1,3,5"（每周，周一=1…周日=7）或 "m1,15"（每月几号；当月没这天则跳过，
+    /// 如 31 号在 2 月不触发）。必配 at。None=每天（只有 at）或纯间隔（只有 every）。
+    #[serde(default)]
+    pub on: Option<String>,
     /// "skip"（默认）| "queue"
     #[serde(default)]
     pub when_idle: String,
@@ -76,6 +80,69 @@ pub fn parse_at(s: &str) -> Option<(u32, u32)> {
     (h < 24 && m < 60).then_some((h, m))
 }
 
+/// "w1,3,5" / "m1,15" -> (kind, days)。w=1..7（周一=1），m=1..31。
+pub fn parse_on(s: &str) -> Option<(char, Vec<u32>)> {
+    let s = s.trim();
+    let kind = s.chars().next()?;
+    if !matches!(kind, 'w' | 'm') {
+        return None;
+    }
+    let mut days: Vec<u32> = Vec::new();
+    for p in s[1..].split(',') {
+        let n: u32 = p.trim().parse().ok()?;
+        let ok = if kind == 'w' { (1..=7).contains(&n) } else { (1..=31).contains(&n) };
+        if !ok || days.contains(&n) {
+            return None;
+        }
+        days.push(n);
+    }
+    (!days.is_empty()).then_some((kind, days))
+}
+
+/// 严格晚于 from_ms 的下一次「选中日 + 本地 HH:MM」。逐日前推（周≤7 天、月≤62 天一轮），
+/// 月内不存在的日自然跳过（31 号遇短月=顺延到有 31 的月份）。DST 交给 mktime 归一。
+pub fn next_on(on: &str, h: u32, m: u32, from_ms: u64) -> Option<u64> {
+    let (kind, days) = parse_on(on)?;
+    let span = if kind == 'w' { 8 } else { 63 };
+    for ahead in 0..span {
+        let mut tm = local_parts(from_ms + ahead as u64 * 86_400_000)?;
+        let ours = match kind {
+            'w' => { let w = tm.tm_wday; if w == 0 { 7 } else { w as u32 } }
+            _ => tm.tm_mday as u32,
+        };
+        if !days.contains(&ours) {
+            continue;
+        }
+        tm.tm_hour = h as i32;
+        tm.tm_min = m as i32;
+        tm.tm_sec = 0;
+        if let Some(ms) = epoch_ms_of(tm) {
+            if ms > from_ms {
+                return Some(ms);
+            }
+        }
+    }
+    None
+}
+
+/// 人话排期（列表/面板/CLI 共用一个源）：周/月/每天/间隔。
+pub fn sched_text(t: &Task) -> String {
+    let at = t.at.as_deref().unwrap_or("");
+    match t.on.as_deref().and_then(parse_on) {
+        Some(('w', ds)) => format!("每周 {} {at}", ds.iter().map(|d| format!("周{d}")).collect::<Vec<_>>().join(",")),
+        Some(('m', ds)) => format!("每月 {}日 {at}", ds.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")),
+        Some(_) => format!("每天 {at}"), // parse_on 只产 w/m，这里防御性兜底
+        None if !at.is_empty() => format!("每天 {at}"),
+        None => match t.every_ms {
+            Some(e) if e % 86_400_000 == 0 => format!("每 {}d", e / 86_400_000),
+            Some(e) if e % 3_600_000 == 0 => format!("每 {}h", e / 3_600_000),
+            Some(e) if e % 60_000 == 0 => format!("每 {}m", e / 60_000),
+            Some(e) => format!("每 {}s", e / 1000),
+            None => "一次性?".into(),
+        },
+    }
+}
+
 fn local_parts(ms: u64) -> Option<libc::tm> {
     let t = (ms / 1000) as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -113,7 +180,7 @@ pub fn next_daily(h: u32, m: u32, from_ms: u64) -> Option<u64> {
 }
 
 /// 校验 spec 并生成可入库的 Task。at 非法、every 过短、双空日程都在这里拦下。
-pub fn new_task(name: &str, tab: u64, message: &str, every_ms: Option<u64>, at: Option<&str>, when_idle: &str, spawn: Option<&str>, now: u64) -> Result<Task, String> {
+pub fn new_task(name: &str, tab: u64, message: &str, every_ms: Option<u64>, at: Option<&str>, on: Option<&str>, when_idle: &str, spawn: Option<&str>, now: u64) -> Result<Task, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("任务名不能为空".into());
@@ -133,14 +200,21 @@ pub fn new_task(name: &str, tab: u64, message: &str, every_ms: Option<u64>, at: 
         return Err(format!("when_idle 只认 skip/queue，收到 {wi}"));
     }
     let at_s = at.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
-    let next_ms = match (&at_s, every_ms) {
-        (Some(a), _) => {
+    let on_s = on.map(|o| o.trim().to_string()).filter(|o| !o.is_empty());
+    let next_ms = match (&on_s, &at_s, every_ms) {
+        (Some(o), Some(a), _) => {
+            let (h, m) = parse_at(a).ok_or_else(|| format!("at 要 HH:MM，收到 {a}"))?;
+            parse_on(o).ok_or_else(|| format!("on 要 w1,3,5（周 1-7）或 m1,15（月 1-31），收到 {o}"))?;
+            next_on(o, h, m, now).ok_or("算不出下次触发时刻（时区数据缺失？）")?
+        }
+        (Some(_), None, _) => return Err("--weekly/--monthly 需要配 --at HH:MM".into()),
+        (None, Some(a), _) => {
             let (h, m) = parse_at(a).ok_or_else(|| format!("at 要 HH:MM，收到 {a}"))?;
             next_daily(h, m, now).ok_or("算不出下次触发时刻（时区数据缺失？）")?
         }
-        (None, Some(e)) if e >= EVERY_MIN_MS => now + e,
-        (None, Some(e)) => return Err(format!("every 至少 {EVERY_MIN_MS} ms，收到 {e}")),
-        (None, None) => return Err("every/at 至少给一个".into()),
+        (None, None, Some(e)) if e >= EVERY_MIN_MS => now + e,
+        (None, None, Some(e)) => return Err(format!("every 至少 {EVERY_MIN_MS} ms，收到 {e}")),
+        (None, None, None) => return Err("every/at/weekly/monthly 至少给一个".into()),
     };
     let spawn_s = spawn.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if spawn.map(|s| s.trim().is_empty()) == Some(true) {
@@ -152,6 +226,7 @@ pub fn new_task(name: &str, tab: u64, message: &str, every_ms: Option<u64>, at: 
         message: message.to_string(),
         every_ms,
         at: at_s,
+        on: on_s,
         when_idle: wi.to_string(),
         spawn: spawn_s,
         next_ms,
@@ -165,10 +240,12 @@ pub fn new_task(name: &str, tab: u64, message: &str, every_ms: Option<u64>, at: 
 /// fire/skip/miss 之后的下次排期。interval 不补跑宕机期间漏掉的轮次
 /// （shortcut: 补跑语义 P2 与 done 回执一起定，先按"从现在重新计时"）。
 pub fn reschedule(t: &mut Task, now: u64) {
-    t.next_ms = match (t.at.as_deref().and_then(parse_at), t.every_ms) {
-        (Some((h, m)), _) => next_daily(h, m, now).unwrap_or(now + 60_000),
-        (None, Some(e)) => now + e,
-        (None, None) => now + 3_600_000,
+    // on 存在但 at 缺（new_task 拒绝，只可能是手改盘文件）→ 退化按每天/间隔走。
+    t.next_ms = match (t.on.as_deref().and_then(parse_on), t.at.as_deref().and_then(parse_at), t.every_ms) {
+        (Some(_), Some((h, m)), _) => t.on.as_deref().and_then(|o| next_on(o, h, m, now)).unwrap_or(now + 60_000),
+        (_, Some((h, m)), _) => next_daily(h, m, now).unwrap_or(now + 60_000),
+        (_, None, Some(e)) => now + e,
+        _ => now + 3_600_000,
     };
 }
 
@@ -251,22 +328,22 @@ mod tests {
     #[test]
     fn new_task_validation_and_schedule() {
         let now = 1_700_000_000_000;
-        let ok = new_task("morning", 3, "做晨报", Some(3_600_000), None, "", None, now).unwrap();
+        let ok = new_task("morning", 3, "做晨报", Some(3_600_000), None, None, "", None, now).unwrap();
         assert_eq!(ok.next_ms, now + 3_600_000);
         assert_eq!(ok.when_idle, "skip", "缺省 skip");
-        assert!(new_task("morning", 3, "x", Some(1000), None, "", None, now).is_err(), "every 下限");
-        assert!(new_task("morning", 3, "x", None, None, "", None, now).is_err(), "双空日程");
-        assert!(new_task("bad name", 3, "x", Some(6_000), None, "", None, now).is_err(), "名字带空格破坏文本头");
+        assert!(new_task("morning", 3, "x", Some(1000), None, None, "", None, now).is_err(), "every 下限");
+        assert!(new_task("morning", 3, "x", None, None, None, "", None, now).is_err(), "双空日程");
+        assert!(new_task("bad name", 3, "x", Some(6_000), None, None, "", None, now).is_err(), "名字带空格破坏文本头");
         // at 合法时能建出来：
-        assert!(new_task("ok", 3, "x", None, Some("09:00"), "queue", None, now).is_ok());
+        assert!(new_task("ok", 3, "x", None, Some("09:00"), None, "queue", None, now).is_ok());
         // spawn 模板：存下、空串拒收
-        let with_spawn = new_task("tidy", 3, "x", None, Some("03:22"), "queue", Some(" pi --bot foo "), now).unwrap();
+        let with_spawn = new_task("tidy", 3, "x", None, Some("03:22"), None, "queue", Some(" pi --bot foo "), now).unwrap();
         assert_eq!(with_spawn.spawn.as_deref(), Some("pi --bot foo"), "spawn 该 trim 后存下");
-        assert!(new_task("tidy", 3, "x", None, Some("03:22"), "", Some("   "), now).is_err(), "空串 spawn 该拒");
+        assert!(new_task("tidy", 3, "x", None, Some("03:22"), None, "", Some("   "), now).is_err(), "空串 spawn 该拒");
         // at 合法时 next 必须算得出来（此时区机器上）；非法格式必须报错：
-        assert!(new_task("ok", 3, "x", None, Some("99:99"), "", None, now).is_err());
+        assert!(new_task("ok", 3, "x", None, Some("99:99"), None, "", None, now).is_err());
         let long = "字".repeat(MESSAGE_MAX + 1);
-        assert!(new_task("ok", 3, &long, Some(6_000), None, "", None, now).is_err());
+        assert!(new_task("ok", 3, &long, Some(6_000), None, None, "", None, now).is_err());
     }
 
     #[test]
@@ -277,7 +354,7 @@ mod tests {
             message: "m".into(),
             every_ms: Some(60_000),
             at: Some("09:00".into()),
-            when_idle: "skip".into(),
+            on: None, when_idle: "skip".into(),
             spawn: None,
             next_ms: 0,
             last_fire_ms: None,
@@ -304,7 +381,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pd-tasks-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let t = new_task("morning", 3, "做晨报", Some(3_600_000), None, "queue", None, 1_700_000_000_000).unwrap();
+        let t = new_task("morning", 3, "做晨报", Some(3_600_000), None, None, "queue", None, 1_700_000_000_000).unwrap();
         save(&dir, &[t.clone()]).unwrap();
         assert_eq!(load(&dir), vec![t]);
         // 坏文件：改名保留，不静默清空。

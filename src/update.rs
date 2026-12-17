@@ -229,8 +229,8 @@ pub fn send(target: &str, text: &str) -> Result<(), String> {
 /// `pi-dock task add` 的参数拆分：flag 吃掉自己的值，其余按位置落 pos。
 /// 抽成纯函数是为了钉住回归：flag 值泄进 message 曾经只在真联调里暴露。
 #[allow(clippy::type_complexity)]
-pub fn task_add_args(rest: &[String]) -> Result<(Vec<String>, Option<u64>, Option<String>, bool, Option<String>), String> {
-    let (mut pos, mut every, mut at, mut queue, mut spawn) = (Vec::new(), None, None, false, None);
+pub fn task_add_args(rest: &[String]) -> Result<(Vec<String>, Option<u64>, Option<String>, bool, Option<String>, Option<String>), String> {
+    let (mut pos, mut every, mut at, mut queue, mut spawn, mut on) = (Vec::new(), None, None, false, None, None);
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -241,6 +241,14 @@ pub fn task_add_args(rest: &[String]) -> Result<(Vec<String>, Option<u64>, Optio
             }
             "--at" => {
                 at = Some(rest.get(i + 1).ok_or("--at 缺参数")?.clone());
+                i += 2;
+            }
+            "--weekly" => {
+                on = Some(format!("w{}", rest.get(i + 1).ok_or("--weekly 缺参数（如 1,3,5）")?));
+                i += 2;
+            }
+            "--monthly" => {
+                on = Some(format!("m{}", rest.get(i + 1).ok_or("--monthly 缺参数（如 1,15）")?));
                 i += 2;
             }
             "--spawn" => {
@@ -257,27 +265,23 @@ pub fn task_add_args(rest: &[String]) -> Result<(Vec<String>, Option<u64>, Optio
             }
         }
     }
-    Ok((pos, every, at, queue, spawn))
+    Ok((pos, every, at, queue, spawn, on))
 }
 
 /// `pi-dock task add|list|rm`。add 的日程/文本校验在 tasks::new_task，daemon 会再校一遍。
 pub fn task(sub: &str, rest: &[String]) -> Result<(), String> {
     match sub {
         "add" => {
-            let (pos, every, at, queue, spawn) = task_add_args(rest)?;
+            let (pos, every, at, queue, spawn, on) = task_add_args(rest)?;
             if pos.len() < 3 {
                 return Err("用法: pi-dock task add <tab> <名字> [--every 6h|--at 09:00] [--queue] [--spawn 'pi --bot x'] <消息...>".into());
             }
             let cards = cards(&crate::dock_dir())?;
             let tab = resolve_card(&cards, &pos[0])?;
-            let task = crate::tasks::new_task(&pos[1], tab, &pos[2..].join(" "), every, at.as_deref(), if queue { "queue" } else { "" }, spawn.as_deref(), crate::tasks::now_ms())?;
+            let task = crate::tasks::new_task(&pos[1], tab, &pos[2..].join(" "), every, at.as_deref(), on.as_deref(), if queue { "queue" } else { "" }, spawn.as_deref(), crate::tasks::now_ms())?;
             let ack = one_shot(&crate::proto::ClientMsg::TaskAdd { task: task.clone() })?;
             if ack.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                let sched = match (task.at.as_deref(), task.every_ms) {
-                    (Some(a), _) => format!("每天 {a}"),
-                    (None, Some(e)) => format!("每 {}s", e / 1000),
-                    _ => "?".into(),
-                };
+                let sched = crate::tasks::sched_text(&task);
                 let next = ack["tasks"].as_array().and_then(|l| l.iter().find(|t| t["name"] == task.name).and_then(|t| t["next_ms"].as_u64())).unwrap_or(task.next_ms);
                 println!("已添加 {}：tab #{}，{sched}，下次 {}", task.name, task.tab, crate::tasks::fmt_local(next));
                 Ok(())
@@ -293,11 +297,10 @@ pub fn task(sub: &str, rest: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             for t in list {
-                let sched = match (t["at"].as_str(), t["every_ms"].as_u64()) {
-                    (Some(a), _) => format!("每天 {a}"),
-                    (None, Some(e)) => format!("每 {}s", e / 1000),
-                    _ => "?".into(),
-                };
+                // 反序列化回 Task 再走 sched_text：否则周/月任务会被误显成「每天 HH:MM」。
+                let sched = serde_json::from_value::<crate::tasks::Task>(t.clone())
+                    .map(|tk| crate::tasks::sched_text(&tk))
+                    .unwrap_or_else(|_| "?".into());
                 let pause = if t["paused"].as_bool().unwrap_or(false) { " [暂停]" } else { "" };
                 let wake = if t["spawn"].as_str().is_some() { " [离线唤醒]" } else { "" };
                 println!("{}  tab #{}  {sched}  下次 {}  上次 {}{wake}{pause}", t["name"].as_str().unwrap_or("?"), t["tab"], crate::tasks::fmt_local(t["next_ms"].as_u64().unwrap_or(0)), t["last_result"].as_str().unwrap_or("未触发"));
@@ -689,16 +692,24 @@ mod cli_tests {
     fn task_add_args_flag_values_stay_out_of_message() {
         // 回归：--every 的值曾经泄进消息（"5s 做晨报"）。
         let v = |s: &[&str]| -> Vec<String> { s.iter().map(|x| x.to_string()).collect() };
-        let (pos, every, at, queue, spawn) = task_add_args(&v(&["1", "morning", "--every", "5s", "做晨报"])).unwrap();
+        let (pos, every, at, queue, spawn, on) = task_add_args(&v(&["1", "morning", "--every", "5s", "做晨报"])).unwrap();
         assert_eq!(pos, v(&["1", "morning", "做晨报"]));
         assert_eq!(every, Some(5_000));
         assert_eq!(at, None);
         assert!(!queue);
         assert_eq!(spawn, None);
-        let (pos, every, at, queue, spawn) = task_add_args(&v(&["bot:x", "n", "--at", "09:00", "--queue", "a b", "--every", "6h", "--spawn", "pi --bot x"])).unwrap();
+        assert_eq!(on, None, "没给 --weekly/--monthly 就是每天/间隔");
+        let (pos, every, at, queue, spawn, on) = task_add_args(&v(&["bot:x", "n", "--at", "09:00", "--queue", "a b", "--every", "6h", "--spawn", "pi --bot x"])).unwrap();
         assert_eq!(pos, v(&["bot:x", "n", "a b"]), "flag 夹在消息中间也要被吃掉");
         assert_eq!((every, at.as_deref(), queue), (Some(21_600_000), Some("09:00"), true));
         assert_eq!(spawn.as_deref(), Some("pi --bot x"));
+        assert_eq!(on, None);
+        // 周/月：值进 on（带协议前缀），不泄进消息
+        let (pos, _, at, _, _, on) = task_add_args(&v(&["3", "周报", "--weekly", "1,3,5", "--at", "09:00", "写周报"])).unwrap();
+        assert_eq!((pos, at.as_deref(), on.as_deref()), (v(&["3", "周报", "写周报"]), Some("09:00"), Some("w1,3,5")));
+        let (_, _, _, _, _, on) = task_add_args(&v(&["3", "月结", "--monthly", "1,15", "--at", "18:30", "对账"])).unwrap();
+        assert_eq!(on.as_deref(), Some("m1,15"));
+        assert!(task_add_args(&v(&["1", "n", "m", "--weekly"])).is_err(), "--weekly 缺值");
         assert!(task_add_args(&v(&["1", "n", "m", "--every"])).is_err(), "--every 缺值");
         assert!(task_add_args(&v(&["1", "n", "m", "--every", "wk"])).is_err(), "坏时长");
     }

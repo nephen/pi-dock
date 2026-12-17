@@ -1171,6 +1171,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                 &task.message,
                 task.every_ms,
                 task.at.as_deref(),
+                task.on.as_deref(),
                 &task.when_idle,
                 task.spawn.as_deref(),
                 now,

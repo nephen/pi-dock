@@ -75,6 +75,8 @@ struct View {
     task_target: u64,
     task_name: String,
     task_at: Option<String>,
+    /// 向导第 3 步解析出的选中日（"w1,3,5"/"m1,15"），配 task_at 用；None=每天。
+    task_on: Option<String>,
     task_every: Option<u64>,
     task_err: String,
     /// Enter/重复点选中行展开：消息全文与完整字段。
@@ -129,6 +131,7 @@ impl View {
             task_target: 0,
             task_name: String::new(),
             task_at: None,
+            task_on: None,
             task_every: None,
             task_err: String::new(),
             task_detail: false,
@@ -948,22 +951,35 @@ fn resolve_tab_input(view: &View, input: &str) -> Result<u64, String> {
 }
 
 /// 向导第 3 步：一行日程。HH:MM → 每天；90s/10m/6h/2d → 间隔。
-fn wiz_schedule(input: &str) -> Result<(Option<u64>, Option<String>), String> {
+/// 向导第 3 步：返回 (every, at, on)。纯 at = 每天；"w1,3,5 09:00" / "周1,3,5 09:00"
+/// = 每周选中日；"m1,15 09:00" / "月1 09:00" = 每月几号。中文前缀自动转成协议里的 w/m。
+fn wiz_schedule(input: &str) -> Result<(Option<u64>, Option<String>, Option<String>), String> {
     let s = input.trim();
     if crate::tasks::parse_at(s).is_some() {
-        return Ok((None, Some(s.to_string())));
+        return Ok((None, Some(s.to_string()), None));
     }
     if let Some(ms) = crate::tasks::parse_duration(s) {
-        return Ok((Some(ms), None));
+        return Ok((Some(ms), None, None));
     }
-    Err(format!("看不懂 {s}：给 09:00（每天）或 6h/30m/90s/2d（间隔）"))
+    let (on, at) = s.split_once(char::is_whitespace).ok_or_else(|| {
+        format!("看不懂 {s}：09:00（每天）· 6h/30m（间隔）· 周1,3,5 09:00 · 月1,15 09:00")
+    })?;
+    let on = on.replace('周', "w").replace('月', "m").replace('，', ",");
+    let at = at.trim();
+    if crate::tasks::parse_on(&on).is_none() {
+        return Err(format!("选中日看不懂 {on}：要 w1,3,5（周 1-7）或 m1,15（月 1-31）"));
+    }
+    if crate::tasks::parse_at(at).is_none() {
+        return Err(format!("时刻看不懂 {at}：要 HH:MM"));
+    }
+    Ok((None, Some(at.to_string()), Some(on)))
 }
 
 fn wiz_prompt(step: u8) -> &'static str {
     match step {
         1 => "目标 tab（编号或名字）:",
         2 => "任务名（不能含空格）:",
-        3 => "日程（09:00=每天 · 6h=每隔）:",
+        3 => "日程（09:00=每天 · 6h=每隔 · 周1,3,5 09:00 · 月1 09:00）:",
         4 => "消息内容:",
         _ => "",
     }
@@ -993,9 +1009,10 @@ fn wiz_advance(
         }
         3 => {
             let s = String::from_utf8_lossy(&view.task_buf).into_owned();
-            let (every, at) = wiz_schedule(&s)?;
+            let (every, at, on) = wiz_schedule(&s)?;
             view.task_every = every;
             view.task_at = at;
+            view.task_on = on;
             view.task_buf.clear();
             view.task_wiz = 4;
         }
@@ -1007,12 +1024,14 @@ fn wiz_advance(
                 &message,
                 view.task_every,
                 view.task_at.as_deref(),
+                view.task_on.as_deref(),
                 "skip",
                 None,
                 crate::tasks::now_ms(),
             )?;
             view.task_wiz = 0;
             view.task_buf.clear();
+            view.task_on = None;
             if apply_action(sock, term, view, Action::Wire(ClientMsg::TaskAdd { task }))? {
                 return Ok(());
             }
@@ -1155,20 +1174,9 @@ fn task_panel_rect(cols: u16, rows: u16, view: &View) -> Rect {
     Rect::new(cols.saturating_sub(w) / 2, rows.saturating_sub(h) / 2, w, h)
 }
 
+/// 排期人话文本的唯一来源在 tasks::sched_text（周/月/每天/间隔一处算）。
 fn task_sched_text(t: &crate::tasks::Task) -> String {
-    match (t.at.as_deref(), t.every_ms) {
-        (Some(a), _) => format!("每天 {a}"),
-        (None, Some(e)) => {
-            if e % 3_600_000 == 0 {
-                format!("每 {}h", e / 3_600_000)
-            } else if e % 60_000 == 0 {
-                format!("每 {}m", e / 60_000)
-            } else {
-                format!("每 {}s", e / 1000)
-            }
-        }
-        _ => "?".into(),
-    }
+    crate::tasks::sched_text(t)
 }
 
 fn task_panel(view: &View, width: u16, height: u16) -> Paragraph<'static> {
@@ -2378,9 +2386,9 @@ fn fit(s: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply, apply_edit_key, begin_rename, char_start_before, compose_rename, copy_toast_rect, del_before, double_click_area, esc_may_continue, fit, is_double_click, memory_line, memory_text, close_confirm_dialog, csi_body_pending, parse_edit_key, rename_caret, rename_dialog, rename_rect, shift_area, slice_row,
+        apply, apply_edit_key, begin_rename, compose_rename, copy_toast_rect, del_before, double_click_area, esc_may_continue, fit, is_double_click, memory_line, memory_text, close_confirm_dialog, csi_body_pending, parse_edit_key, rename_caret, rename_dialog, rename_rect, shift_area, slice_row,
         mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast, render_help,
-        sidebar, system_line, totals_line, word_range, Card, EditKey, Paint, View,
+        sidebar, system_line, task_sched_text, totals_line, word_range, Card, EditKey, Paint, View,
         clear_cells, pop_utf8_char, resolve_tab_input, set_selection, task_detail_lines, task_header, task_panel, task_panel_rect, wiz_schedule,
         complete_utf8_len, menu_hit, tab_menu,
     };
@@ -2623,6 +2631,27 @@ mod tests {
     }
 
     #[test]
+    fn panel_shows_weekly_monthly_schedule() {
+        use crate::tasks::Task;
+        // 面板/详情的排期文本必须走 tasks::sched_text，否则周任务会被显示成「每天 09:00」。
+        let mk = |on: Option<&str>, at: &str| Task {
+            name: "x".into(), tab: 1, message: "m".into(), every_ms: None, at: Some(at.into()),
+            on: on.map(|s| s.to_string()), when_idle: "skip".into(), spawn: None, next_ms: 0,
+            last_fire_ms: None, last_result: String::new(), paused: false, spawn_wait: None,
+        };
+        assert_eq!(task_sched_text(&mk(Some("w1,5"), "09:00")), "每周 周1,周5 09:00");
+        assert_eq!(task_sched_text(&mk(Some("m15"), "18:30")), "每月 15日 18:30");
+        assert_eq!(task_sched_text(&mk(None, "07:30")), "每天 07:30");
+        let mut view = View::new();
+        view.tasks = vec![mk(Some("w5"), "09:00")];
+        let txt = task_panel(&view, 60, 8);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 60, 8));
+        txt.render(Rect::new(0, 0, 60, 8), &mut buf);
+        let s: String = buf.content().iter().map(|c| c.symbol()).collect::<String>().replace(' ', "");
+        assert!(s.contains("每周"), "面板列表要显示周排期: {s}");
+    }
+
+    #[test]
     fn task_header_is_its_own_row() {
         let mut view = View::new();
         view.cards = vec![Card { id: 1, name: "a".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false, bot_name: String::new() }];
@@ -2650,9 +2679,17 @@ mod tests {
         assert!(resolve_tab_input(&view, "").is_err());
         assert!(resolve_tab_input(&view, "i").is_err(), "多命中要报错不猜（ops/独立站 都含… 不含；这里无匹配）");
 
-        assert_eq!(wiz_schedule("09:00"), Ok((None, Some("09:00".into()))));
-        assert_eq!(wiz_schedule("6h"), Ok((Some(21_600_000), None)));
-        assert_eq!(wiz_schedule("30m"), Ok((Some(1_800_000), None)));
+        assert_eq!(wiz_schedule("09:00"), Ok((None, Some("09:00".into()), None)));
+        assert_eq!(wiz_schedule("6h"), Ok((Some(21_600_000), None, None)));
+        assert_eq!(wiz_schedule("30m"), Ok((Some(1_800_000), None, None)));
+        // 每周/每月：中文前缀与协议前缀都认，逗号中英文都认
+        assert_eq!(wiz_schedule("周1,3,5 09:00"), Ok((None, Some("09:00".into()), Some("w1,3,5".into()))));
+        assert_eq!(wiz_schedule("w1,3,5 09:00"), Ok((None, Some("09:00".into()), Some("w1,3,5".into()))));
+        assert_eq!(wiz_schedule("月1，15 18:30"), Ok((None, Some("18:30".into()), Some("m1,15".into()))));
+        assert_eq!(wiz_schedule("m15 09:00"), Ok((None, Some("09:00".into()), Some("m15".into()))));
+        assert!(wiz_schedule("周9 09:00").is_err(), "周 9 非法");
+        assert!(wiz_schedule("周1 99:99").is_err(), "坏时刻");
+        assert!(wiz_schedule("周1").is_err(), "选中日必须带时刻");
         assert!(wiz_schedule("每天早九点").is_err());
         assert!(wiz_schedule("0.5d").is_err());
     }
@@ -2664,8 +2701,8 @@ mod tests {
         let mut view = View::new();
         view.task_panel = true;
         view.tasks = vec![
-            Task { name: "早会".into(), tab: 3, message: "m".into(), every_ms: None, at: Some("09:00".into()), when_idle: "skip".into(), spawn: None, next_ms: 1, last_fire_ms: None, last_result: "done".into(), paused: false, spawn_wait: None },
-            Task { name: "巡检".into(), tab: 8, message: "m".into(), every_ms: Some(1_800_000), at: None, when_idle: "skip".into(), spawn: None, next_ms: 2, last_fire_ms: None, last_result: "skipped:busy".into(), paused: true, spawn_wait: None },
+            Task { name: "早会".into(), tab: 3, message: "m".into(), every_ms: None, at: Some("09:00".into()), on: None, when_idle: "skip".into(), spawn: None, next_ms: 1, last_fire_ms: None, last_result: "done".into(), paused: false, spawn_wait: None },
+            Task { name: "巡检".into(), tab: 8, message: "m".into(), every_ms: Some(1_800_000), at: None, on: None, when_idle: "skip".into(), spawn: None, next_ms: 2, last_fire_ms: None, last_result: "skipped:busy".into(), paused: true, spawn_wait: None },
         ];
         view.task_sel = 1;
         view.task_wiz = 3;
@@ -2734,7 +2771,7 @@ mod tests {
             message: "把本周渠道数据拉一遍，按选题库格式写复盘要点并推送到微信，注意脱敏服务器信息".into(),
             every_ms: None,
             at: Some("21:00".into()),
-            when_idle: "skip".into(),
+            on: None, when_idle: "skip".into(),
             spawn: None,
             next_ms: 1,
             last_fire_ms: Some(2),

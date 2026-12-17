@@ -30,7 +30,7 @@ description: |
 ## 命令
 
 ```bash
-pi-dock task add <tab> <任务名> [--every 6h|--at 09:00] [--queue] [--spawn 'pi --bot x'] <消息...>
+pi-dock task add <tab> <任务名> [--every 6h | --at 09:00 | --weekly 1,3,5 --at 09:00 | --monthly 1,15 --at 09:00] [--queue] [--spawn 'pi --bot x'] <消息...>
 pi-dock task list          # 名字/排期/目标 tab/上次结果/[离线唤醒]
 pi-dock task rm <任务名>
 pi-dock send <tab|名字> <文本...>     # 往目标 pane 注入一行并回车（手动 fire/调试）
@@ -40,12 +40,13 @@ pi-dock stop               # 停 daemon（会打断所有 tab，慎）
 ```
 
 - tab 寻址：id、bot 名、显示名都行；优先级 bot名精确 > bot名子串 > 显示名精确 > 显示名子串。
-- 排期：`--at 09:00` 每天本地时刻；`--every 6h`（m/h/d）间隔；都不给 = 一次性（配合手动或 --spawn）。
+- 排期：`--at 09:00` 每天本地时刻；`--weekly 1,3,5 --at 09:00` 每周选中日（周一=1…周日=7）；`--monthly 1,15 --at 09:00` 每月几号（当月无此日则跳过，如 31 号遇 2 月顺延到 3 月）；`--every 6h`（s/m/h/d）间隔；都不给 = 一次性（配合手动或 --spawn）。--weekly/--monthly 必须配 --at。
 - 到点行为：往目标会话注入一条 custom 消息，首行 `[dock-task 任务名]`；**bot 端约定：这类消息是调度任务不是人话，不要写进记忆**。
 - 目标正忙：默认 skip（记 missed）；`--queue` 排队等空闲。
 - 目标不在线：带 `--spawn` 才拉起新会话补发（离线唤醒）；不带则记 missed。
 - done 回执由 pane 内 pi 的 pi-dock 扩展在回合落定时发；`task list` 的"上次结果"即对账依据。
 - 任务持久化在 `$PI_DOCK_DIR/tasks.json`，daemon 重启自动续排。
+- `task list` 与界面面板显示的是同一份人话排期（每周 周1,周3 09:00 / 每月 1,15日 09:00 / 每天 09:00 / 每 1h）；界面新建向导第 3 步也认「周1,3,5 09:00」「月1 09:00」。
 
 ## 改名与会话名
 
@@ -122,7 +123,7 @@ mod tests {
     #[test]
     fn skill_doc_covers_the_cli_surface() {
         // 与 main.rs 帮助同步的最低集合：漏了就是文档欠账（联调踩过"文档≠实现"的坑）。
-        for token in ["task add", "send <", "watch", "update --handoff", "dock-task", "--spawn", "--queue", "PI_DOCK_DIR", "maintained-by: pi-dock"] {
+        for token in ["task add", "send <", "watch", "update --handoff", "dock-task", "--spawn", "--queue", "--weekly", "--monthly", "PI_DOCK_DIR", "maintained-by: pi-dock"] {
             assert!(SOURCE.contains(token), "skill 缺 {token}");
         }
         assert!(SOURCE.starts_with("---\nname: pi-dock"), "frontmatter 首行必须是 ---");
