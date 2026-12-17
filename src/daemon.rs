@@ -1474,6 +1474,12 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
         for tab in self.tabs.values() {
             tab.pause.store(true, Ordering::SeqCst);
         }
+        // 读线程最多还有一个 20ms poll 周期在途：等它停到 pause 检查上，再把队列里的
+        // 事件（尤其 PTY 输出）吃进 parser，然后才导出。少这一步，交接后屏幕会缺一段。
+        thread::sleep(Duration::from_millis(40));
+        while let Ok(ev) = self.rx.try_recv() {
+            self.on_event(ev);
+        }
         let mut panes = Vec::new();
         let mut fds = Vec::new();
         for id in self.order.clone() {
@@ -2329,12 +2335,29 @@ fn rss_of_pid(pid: u32) -> u64 {
 }
 
 /// PTY 读线程。交接时靠 pause 标志停读，避免两边瓜分输出。
+/// 必须用带超时的 poll 而不是直接阻塞 read()：pause 是在 read() 之外检查的，线程一旦
+/// 已经卡在 read() 里，置 pause 也拦不住它偷走一批字节——而那批字节在导出之后才入队，
+/// manifest 里没有，交接完屏幕就少一段（tests/handoff_live.rs 的"缺号"即此）。
 fn start_reader(mut reader: File, pause: Arc<AtomicBool>, tx: Sender<Ev>, id: u64) {
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
+        let raw = reader.as_raw_fd();
         loop {
             while pause.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(10));
+            }
+            let mut pfd = libc::pollfd { fd: raw, events: libc::POLLIN, revents: 0 };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 20) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                let _ = tx.send(Ev::PtyEof(id));
+                break;
+            }
+            // 超时/无关事件都要回到 pause 检查，绝不能顺手阻塞在 read() 上。
+            if rc == 0 || pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+                continue;
             }
             match reader.read(&mut buf) {
                 Ok(0) => {
