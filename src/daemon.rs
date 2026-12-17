@@ -1485,7 +1485,7 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                 cols,
                 rows,
                 state: tab.state.clone(),
-                screen: screen_text(&tab.parser),
+                screen: screen_styled(&tab.parser),
             });
             fds.push(tab.master.as_raw_fd());
         }
@@ -1781,7 +1781,7 @@ fn split_args(raw: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_session_info, bot_name, card_display_name, card_name, replay_ansi, screen_text, hook_owns_session, is_descendant, last_entry_id, merge_title, pane_id_to_tab, parent_of, peer_pid, seq_is_fresh, session_rename_name, shell_arg, shell_quote, split_args};
+    use super::{append_session_info, bot_name, card_display_name, card_name, replay_ansi, screen_styled, hook_owns_session, is_descendant, last_entry_id, merge_title, pane_id_to_tab, parent_of, peer_pid, seq_is_fresh, session_rename_name, shell_arg, shell_quote, split_args};
     use crate::proto::{ClientMsg, Inbound};
 
     #[test]
@@ -1878,12 +1878,39 @@ mod tests {
         p.process("┌──┬──┐
 │甲│乙│
 ".as_bytes());
-        let lines = screen_text(&p);
+        let lines = screen_styled(&p);
         assert!(lines.iter().any(|l| l.contains("中文表格")), "导出应保留原行文本: {lines:?}");
         assert!(lines.iter().any(|l| l.contains("│甲│乙│")), "表格线要成行: {lines:?}");
         let mut q = vt100::Parser::new(6, 24, 0);
         q.process(replay_ansi(&lines).as_bytes());
-        assert_eq!(screen_text(&q), lines, "重建后逐格一致（含宽字符）");
+        assert_eq!(screen_styled(&q), lines, "重建后逐格一致（含宽字符）");
+    }
+
+    #[test]
+    fn handoff_export_keeps_colors_and_attrs() {
+        // 交接后满屏变白字就是这个回归：导出只带文字、丢了 fg/bg/bold。
+        let mut p = vt100::Parser::new(4, 24, 0);
+        p.process(b"\x1b[31m\xe7\xba\xa2\xe8\x89\xb2\x1b[0m \x1b[1m\xe7\xb2\x97\x1b[0m\r\n");
+        p.process(b"\x1b[38;2;137;180;250mtrue\x1b[0m \x1b[44m\xe5\xba\x95\xe8\x89\xb2\x1b[0m\r\n");
+        let lines = screen_styled(&p);
+        // 基础色走短码（Idx(1) -> 31），逐格比对才是真断言
+        assert!(lines[0].contains("[0;31m红色"), "导出要带前景色 SGR: {:?}", lines[0]);
+        assert!(lines[1].contains("38;2;137;180;250"), "真彩色要原样带走: {:?}", lines[1]);
+        let mut q = vt100::Parser::new(4, 24, 0);
+        q.process(replay_ansi(&lines).as_bytes());
+        // 逐格比对文字与样式
+        let (rows, cols) = p.screen().size();
+        let cell_at = |s: &vt100::Screen, r: u16, c: u16| {
+            let cell = s.cell(r, c).unwrap();
+            (cell.contents(), cell.fgcolor(), cell.bgcolor(), cell.bold())
+        };
+        for r in 0..rows {
+            for c in 0..cols {
+                assert_eq!(cell_at(p.screen(), r, c), cell_at(q.screen(), r, c), "格 ({r},{c}) 样式/文字不一致");
+            }
+        }
+        // 行尾空白不带样式（导出体积与折行风险）
+        assert!(!lines[0].ends_with(' '), "尾部空格要裁掉");
     }
 
     #[test]
@@ -2329,22 +2356,111 @@ fn start_reader(mut reader: File, pause: Arc<AtomicBool>, tx: Sender<Ev>, id: u6
 }
 
 /// 导出屏幕纯文本。vt100::Parser 的状态不可序列化，只能文本重建，代价是丢颜色。
-fn screen_text(parser: &vt100::Parser) -> Vec<String> {
+/// 交接导出：每行按样式分段带上 SGR，新 daemon replay 之后颜色/粗体/下划线/反显都在。
+/// 早先只导 `contents()`（纯文字），交接完整个屏幕变成默认白字（用户报）。
+/// 走格子的方式与 screen::row_runs 一致：宽字符续格跳过，空格子补一个空格。
+fn screen_styled(parser: &vt100::Parser) -> Vec<String> {
     let screen = parser.screen();
     let (rows, cols) = screen.size();
     (0..rows)
         .map(|row| {
-            let mut line = String::new();
-            for col in 0..cols {
-                // vt100 的 cell() 参数是 (row, col)——写反会把画面按列读、当行写，
-                // 交接后新 daemon 重建出的就是一屏打散的碎片（用户报"handoff 后乱码"）。
-                if let Some(cell) = screen.cell(row, col) {
-                    line.push_str(&cell.contents());
+            // (SGR, 文本) 分段收集：行尾的空白段直接丢掉（带色空格不可见，留着还会撑折行）。
+            let mut pieces: Vec<(String, String)> = Vec::new();
+            let mut col = 0;
+            while col < cols {
+                match screen.cell(row, col) {
+                    Some(cell) if cell.is_wide_continuation() => col += 1,
+                    Some(cell) => {
+                        let text = {
+                            let t = cell.contents();
+                            if t.is_empty() {
+                                " ".to_string()
+                            } else {
+                                t
+                            }
+                        };
+                        let width = if cell.is_wide() {
+                            2
+                        } else {
+                            unicode_width::UnicodeWidthStr::width(text.as_str()).max(1) as u16
+                        };
+                        // 相邻同样式合并成一段：否则每格一条 SGR，导出体积翻十几倍。
+                        let sgr = sgr_of(&cell, text.trim().is_empty());
+                        match pieces.last_mut() {
+                            Some(last) if last.0 == sgr => last.1.push_str(&text),
+                            _ => pieces.push((sgr, text)),
+                        }
+                        col += width;
+                    }
+                    None => {
+                        match pieces.last_mut() {
+                            Some(last) if last.0.is_empty() => last.1.push(' '),
+                            _ => pieces.push((String::new(), " ".into())),
+                        }
+                        col += 1;
+                    }
                 }
             }
-            line.trim_end().to_string()
+            while pieces.last().is_some_and(|(_, t)| t.trim().is_empty()) {
+                pieces.pop();
+            }
+            let mut line = String::new();
+            let mut active = false;
+            for (sgr, text) in pieces {
+                if sgr.is_empty() {
+                    // 无样式段必须显式 reset，否则空格子会继承上一段的颜色（逐格比对抓到过）。
+                    if active {
+                        line.push_str("\x1b[0m");
+                        active = false;
+                    }
+                } else {
+                    line.push_str(&sgr);
+                    active = true;
+                }
+                line.push_str(&text);
+            }
+            if active {
+                line.push_str("\x1b[0m");
+            }
+            line
         })
         .collect()
+}
+
+/// 一个格子的样式 → SGR 前缀（默认色/无属性时返回空串）。
+/// 两个省字节的讲究，因为 manifest 是逐字节读的（见 handoff.rs 的 read_line 注释），
+/// 导出体积直接决定交接窗口长短：
+/// - 空白格只带背景色：前景色/粗体/下划线在空格上不可见，TUI 里这类填充格最多；
+/// - 16 基础色走 30/90 系短码，不用 38;5;N 长码。
+fn sgr_of(cell: &vt100::Cell, blank: bool) -> String {
+    let color = |c: vt100::Color, base: u8, bright: u8| match c {
+        vt100::Color::Default => None,
+        vt100::Color::Idx(i) if i < 8 => Some(format!("{}", base + i)),
+        vt100::Color::Idx(i) if i < 16 => Some(format!("{}", bright + i - 8)),
+        vt100::Color::Idx(i) => Some(format!("{base};5;{i}")),
+        vt100::Color::Rgb(r, g, b) => Some(format!("{};2;{r};{g};{b}", base + 8)),
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if !blank {
+        parts.extend(color(cell.fgcolor(), 30, 90));
+    }
+    parts.extend(color(cell.bgcolor(), 40, 100));
+    if !blank {
+        if cell.bold() {
+            parts.push("1".into());
+        }
+        if cell.underline() {
+            parts.push("4".into());
+        }
+        if cell.inverse() {
+            parts.push("7".into());
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("\x1b[0;{}m", parts.join(";"))
+    }
 }
 
 fn replay_ansi(lines: &[String]) -> String {
