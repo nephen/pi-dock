@@ -69,6 +69,11 @@ pub fn dup(fd: RawFd) -> Result<OwnedFd, String> {
     if copied < 0 {
         return Err(format!("dup: {}", last_error()));
     }
+    // dup 不继承 FD_CLOEXEC：不补上的话，daemon 里每个 tab 的 reader/writer 副本
+    // 会被之后 spawn 的每个 pane 继承（实测第 N 个 pane 握 2×(N-1) 个 ptmx），
+    // 于是 daemon 退出时 PTY 永不 EOF、不发 SIGHUP，pane 变成永生孤儿（每次
+    // handoff/重启叠一代，16 tab 能叠到 40 个 pi）。
+    set_cloexec(copied)?;
     Ok(unsafe { OwnedFd::from_raw_fd(copied) })
 }
 
@@ -117,6 +122,14 @@ pub fn spawn(
             // 成为这个 PTY 的控制终端；没有它 shell 拿不到 job control。
             if libc::ioctl(slave_fd, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
                 libc::_exit(125);
+            }
+            // 扫掉继承来的 fd（0/1/2 已是 slave 的副本，所以从 3 起全关）：
+            // 子进程不能握着别的 tab 的 master，否则那些 PTY 永不 EOF。
+            // dup() 已补 CLOEXEC，这里是第二道保险（防将来又出现裸 dup）。
+            if libc::close_range(3, u32::MAX, 0) != 0 {
+                for fd in 3..1024 {
+                    libc::close(fd);
+                }
             }
             if !dir_fd.is_null() && libc::chdir(dir_fd) < 0 {
                 libc::_exit(124);
@@ -221,6 +234,19 @@ mod tests {
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
         drop(pty.slave);
         Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    #[test]
+    fn dup_is_cloexec_so_panes_cannot_inherit_other_tabs_masters() {
+        // 回归钉：dup 不继承 CLOEXEC，漏了就让每个 pane 握有其它 tab 的 master，
+        // daemon 退出后 PTY 永不 EOF → pane 变永生孤儿（16 tab 叠出 40 个 pi）。
+        let pty = open(80, 24).unwrap();
+        let d = dup(pty.master.as_raw_fd()).unwrap();
+        let flags = unsafe { libc::fcntl(d.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "dup 出来的 fd 必须 CLOEXEC");
+        let f = dup_file(pty.master.as_raw_fd()).unwrap();
+        let flags2 = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags2 & libc::FD_CLOEXEC != 0, "dup_file（reader/writer 用它）同样要 CLOEXEC");
     }
 
     #[test]

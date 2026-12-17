@@ -1434,6 +1434,9 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
     /// 接住旧 daemon 交来的 PTY：不 spawn，用已有 fd 和导出屏幕重建 tab。
     fn adopt(&mut self, pane: PaneState, master: OwnedFd, reader: File, writer: File) {
         let id = pane.id;
+        // SCM_RIGHTS 收到的 fd 不带 CLOEXEC：不补上的话，这个 daemon 之后新开的 tab
+        // 会把交接来的 master 继承走，孤儿问题就跟着交接传下去。
+        let _ = crate::pty::set_cloexec(master.as_raw_fd());
         let mut parser = vt100::Parser::new(pane.rows.max(1), pane.cols.max(1), 0);
         parser.process(replay_ansi(&pane.screen).as_bytes());
         let pause = Arc::new(AtomicBool::new(false));

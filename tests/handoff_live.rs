@@ -4,7 +4,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn bin() -> &'static str {
@@ -31,6 +31,29 @@ fn children(pid: u32) -> Vec<u32> {
 
 fn alive(pid: u32) -> bool {
     pi_dock::pty::alive(pid)
+}
+
+/// 断言失败（panic 展开）也要把子进程收走：importer 一旦留下就是握着 PTY 的野生 daemon，
+/// 本机曾经一次跑出 15 个 `--import-handoff` 残留。
+struct Reap(Vec<Child>);
+impl Drop for Reap {
+    fn drop(&mut self) {
+        for c in self.0.iter_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn wait_gone(pid: u32, secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if !alive(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    !alive(pid)
 }
 
 /// 读到指定 op 的消息为止（中间可能夹着 screen/layout 推送）。
@@ -116,7 +139,7 @@ fn pane_processes_survive_a_daemon_handoff() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let sock = dir.join("pi-dock.sock");
-    let mut old = Command::new(bin())
+    let old = Command::new(bin())
         .arg("--server")
         .env("PI_DOCK_DIR", &dir)
         .env("PI_DOCK_PI", "/bin/true")
@@ -127,6 +150,7 @@ fn pane_processes_survive_a_daemon_handoff() {
         .unwrap();
     assert!(wait_sock(&sock, true, 15), "旧 daemon 没起");
     let old_pid = old.id();
+    let mut reap = Reap(vec![old]);
 
     let mut c = UnixStream::connect(&sock).unwrap();
     assert!(warm(&mut c), "旧 daemon 没回 layout");
@@ -145,7 +169,7 @@ fn pane_processes_survive_a_daemon_handoff() {
     let handoff_sock = PathBuf::from(v.get("sock").and_then(|s| s.as_str()).unwrap());
     let token = v.get("token").and_then(|s| s.as_str()).unwrap().to_string();
 
-    let mut fresh = Command::new(bin())
+    let fresh = Command::new(bin())
         .args(["--import-handoff", handoff_sock.to_str().unwrap(), &token])
         .env("PI_DOCK_DIR", &dir)
         .env("PI_DOCK_PI", "/bin/true")
@@ -157,8 +181,9 @@ fn pane_processes_survive_a_daemon_handoff() {
 
     // 旧 daemon 交完 fd 会退出并删掉 handoff socket。
     assert!(wait_sock(&handoff_sock, false, 30), "交接没在 30 秒内完成");
-    let _ = old.wait();
-    assert!(!alive(old_pid), "旧 daemon 该退出了");
+    let fresh_pid = fresh.id();
+    reap.0.push(fresh);
+    assert!(wait_gone(old_pid, 15), "旧 daemon 该退出了");
     assert!(alive(shell), "★ pane 进程必须活过交接（handoff 的全部意义）");
 
     // 新 daemon 继续读同一个 PTY：tick 数字要能超过交接时的值。
@@ -186,7 +211,8 @@ fn pane_processes_survive_a_daemon_handoff() {
     assert!(missing.is_empty(), "交接期间输出被瓜分或丢字节，缺号: {missing:?}");
 
     send(&mut c2, r#"{"op":"stop"}"#);
-    let _ = fresh.wait();
+    assert!(wait_gone(fresh_pid, 15), "stop 之后新 daemon 该退出（留着就是野生 importer）");
+    drop(reap);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -197,7 +223,7 @@ fn wrong_token_leaves_the_old_daemon_serving() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let sock = dir.join("pi-dock.sock");
-    let mut old = Command::new(bin())
+    let old = Command::new(bin())
         .arg("--server")
         .env("PI_DOCK_DIR", &dir)
         .env("PI_DOCK_PI", "/bin/true")
@@ -207,6 +233,8 @@ fn wrong_token_leaves_the_old_daemon_serving() {
         .spawn()
         .unwrap();
     assert!(wait_sock(&sock, true, 15), "daemon 没起");
+    let old_pid = old.id();
+    let mut reap = Reap(vec![old]);
 
     let mut c = UnixStream::connect(&sock).unwrap();
     assert!(warm(&mut c), "daemon 没回 layout");
@@ -215,7 +243,7 @@ fn wrong_token_leaves_the_old_daemon_serving() {
     let handoff_sock = PathBuf::from(v.get("sock").and_then(|s| s.as_str()).unwrap());
 
     // 用错 token 去领 fd，并且故意不等到超时：直接把它当子进程杀掉。
-    let mut bad = Command::new(bin())
+    let bad = Command::new(bin())
         .args(["--import-handoff", handoff_sock.to_str().unwrap(), "错的token"])
         .env("PI_DOCK_DIR", &dir)
         .stdin(Stdio::null())
@@ -223,12 +251,15 @@ fn wrong_token_leaves_the_old_daemon_serving() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let _ = bad.wait();
-    assert!(alive(old.id()), "旧 daemon 不该因为交接失败就退出");
+    let bad_pid = bad.id();
+    reap.0.push(bad);
+    assert!(wait_gone(bad_pid, 15), "错 token 的 importer 应该自己退出");
+    assert!(alive(old_pid), "旧 daemon 不该因为交接失败就退出");
     // 恢复后还能正常服务：新连接照样能拿到 layout。
     let mut c3 = UnixStream::connect(&sock).unwrap();
     assert!(warm(&mut c3), "交接失败后旧 daemon 应该继续服务");
     send(&mut c3, r#"{"op":"stop"}"#);
-    let _ = old.wait();
+    assert!(wait_gone(old_pid, 15), "stop 之后旧 daemon 该退出");
+    drop(reap);
     let _ = std::fs::remove_dir_all(&dir);
 }
