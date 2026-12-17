@@ -62,6 +62,9 @@ struct View {
     rename_prefix: String,
     menu: Option<(u64, u16, u16, u16)>,
     menu_hover: u8,
+    /// 关闭会话的二次确认弹窗目标 tab（None=没开）。关 tab 不可逆（SIGHUP 杀进程），
+    /// 误触菜单"关闭"/prefix+x 直接执行太危险（用户报）。
+    close_confirm: Option<u64>,
     /// 任务面板（Ctrl+b t / 点摘要行）：看/删/暂停/建，编辑=删重建。
     task_panel: bool,
     tasks: Vec<crate::tasks::Task>,
@@ -117,6 +120,7 @@ impl View {
             rename_prefix: String::new(),
             menu: None,
             menu_hover: 0,
+            close_confirm: None,
             task_panel: false,
             tasks: Vec::new(),
             task_sel: 0,
@@ -330,7 +334,7 @@ fn on_mouse(
                                     send(sock, &ClientMsg::Pin { id })?;
                                 }
                                 _ => {
-                                    send(sock, &ClientMsg::Close)?;
+                                    view.close_confirm = Some(id);
                                 }
                             }
                             return Ok(());
@@ -524,6 +528,39 @@ fn take_input(
     loop {
         if pending.is_empty() {
             return Ok(false);
+        }
+        if let Some(target) = view.close_confirm {
+            if pending.starts_with(b"\x1b[<") {
+                if let Some(len) = complete_mouse(pending) {
+                    pending.drain(..len);
+                    continue;
+                }
+                if stall < 2 {
+                    return Ok(false);
+                }
+                pending.remove(0);
+                continue;
+            }
+            if esc_may_continue(pending, stall) {
+                return Ok(false);
+            }
+            match pending.remove(0) {
+                b'\n' | b'\r' | b'y' | b'Y' => {
+                    view.close_confirm = None;
+                    pending.clear();
+                    send(sock, &ClientMsg::Focus { id: target })?;
+                    if apply_action(sock, term, view, Action::Wire(ClientMsg::Close))? {
+                        return Ok(true);
+                    }
+                }
+                _ => {
+                    view.close_confirm = None;
+                    if pending.first() == Some(&0x1b) {
+                        pending.clear();
+                    }
+                }
+            }
+            continue;
         }
         if view.renaming {
             // 鼠标残序（开改名那次点击的 Up 半截）不能当输入吃：首字节 0x1b 会被
@@ -997,7 +1034,10 @@ fn prefix_action(view: &mut View, byte: u8) -> Option<Action> {
             Some(Action::Wire(ClientMsg::Sidebar { visible: view.sidebar_visible, width: view.sidebar_width }))
         }
         b'c' => Some(Action::Wire(ClientMsg::New { args: String::new() })),
-        b'x' => Some(Action::Wire(ClientMsg::Close)),
+        b'x' => {
+            view.close_confirm = Some(view.focused);
+            None
+        }
         b'n' => Some(Action::Wire(ClientMsg::Focus { id: neighbor(view, 1) })),
         b't' => {
             view.task_panel = !view.task_panel;
@@ -1243,6 +1283,24 @@ fn rename_dialog(view: &View) -> Paragraph<'static> {
 /// 改名输入行的标签。宽度和弹窗渲染共用同一个源——写死数字会差列（「 名字 」实宽 6，
 /// 之前按 5 算，光标正好盖在第一个字上，中文全宽时最显眼，用户报「没考虑中文」）。
 const RENAME_LABEL: &str = " 名字 ";
+
+/// 关闭会话的确认弹窗：红框警示，写明目标与后果；Enter/y 确认，Esc 或任意其他键取消。
+fn close_confirm_dialog(view: &View) -> Paragraph<'static> {
+    let bg = Style::default().bg(Color::Rgb(40, 24, 30));
+    let id = view.close_confirm.unwrap_or(0);
+    let cur = view.cards.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_default();
+    let lines = vec![
+        Line::from(Span::styled(format!(" 会话：{}", fit(&cur, cur_w())), Style::default().fg(Color::DarkGray))).style(bg),
+        Line::from(Span::styled(" 关闭后 pane 进程会被终止，未保存的输入丢失。".to_string(), Style::default().fg(Color::Rgb(249, 226, 175)))).style(bg),
+        Line::from(Span::styled(" y/Enter 确认关闭 · Esc 或任意键取消".to_string(), Style::default().fg(Color::DarkGray))).style(bg),
+    ];
+    Paragraph::new(lines).block(
+        Block::bordered()
+            .title(format!(" ⚠ 关闭 tab #{} ", id))
+            .title_alignment(ratatui::layout::Alignment::Center)
+            .border_style(Style::default().fg(Color::Rgb(243, 139, 168))),
+    )
+}
 
 fn rename_caret(view: &View, area: Rect) -> (u16, u16) {
     let rect = rename_rect(area.width, area.height);
@@ -1622,6 +1680,11 @@ fn draw(f: &mut ratatui::Frame, view: &mut View) {
         let rect = rename_rect(area.width, area.height);
         clear_cells(f.buffer_mut(), rect);
         f.render_widget(rename_dialog(view), rect);
+    }
+    if view.close_confirm.is_some() {
+        let rect = rename_rect(area.width, area.height);
+        clear_cells(f.buffer_mut(), rect);
+        f.render_widget(close_confirm_dialog(view), rect);
     }
     if !view.status.is_empty() && view.status_at.is_some_and(|at| at.elapsed() < COPY_TOAST_SECS) {
         // 基准是 pane 内容区，不是整个终端：herdr 用的是 layout.pane_surface，
@@ -2315,7 +2378,7 @@ fn fit(s: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply, apply_edit_key, begin_rename, char_start_before, compose_rename, copy_toast_rect, del_before, double_click_area, esc_may_continue, fit, is_double_click, memory_line, memory_text, csi_body_pending, parse_edit_key, rename_caret, rename_dialog, rename_rect, shift_area, slice_row,
+        apply, apply_edit_key, begin_rename, char_start_before, compose_rename, copy_toast_rect, del_before, double_click_area, esc_may_continue, fit, is_double_click, memory_line, memory_text, close_confirm_dialog, csi_body_pending, parse_edit_key, rename_caret, rename_dialog, rename_rect, shift_area, slice_row,
         mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast, render_help,
         sidebar, system_line, totals_line, word_range, Card, EditKey, Paint, View,
         clear_cells, pop_utf8_char, resolve_tab_input, set_selection, task_detail_lines, task_header, task_panel, task_panel_rect, wiz_schedule,
@@ -2890,6 +2953,20 @@ mod tests {
         // 普通卡：无前缀，空名=清除手动名（恢复自动标题）
         assert_eq!(compose_rename("", " 随便 "), "随便");
         assert_eq!(compose_rename("", ""), "");
+    }
+
+    #[test]
+    fn close_confirm_dialog_warns_with_target() {
+        let mut view = View::new();
+        view.cards = vec![Card { id: 7, name: "千岛".into(), state: "idle".into(), model: String::new(), activity: String::new(), summary: String::new(), memory_mb: 0, bot: false, pinned: false, bot_name: String::new() }];
+        view.close_confirm = Some(7);
+        let rect = rename_rect(100, 30);
+        let mut buf = Buffer::empty(rect);
+        close_confirm_dialog(&view).render(rect, &mut buf);
+        let txt: String = buf.content().iter().map(|c| c.symbol()).collect::<String>().replace(' ', "");
+        assert!(txt.contains("⚠关闭tab#7"), "标题点名目标: {txt}");
+        assert!(txt.contains("千岛"), "写明将被关的会话");
+        assert!(txt.contains("确认关闭") && txt.contains("取消"), "两个出口都写明");
     }
 
     #[test]

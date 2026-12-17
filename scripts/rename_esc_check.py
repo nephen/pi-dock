@@ -149,3 +149,30 @@ scenario("click_switch", s4)
 scenario("pane_scroll_forwarded", s5)
 scenario("arrow_edit", s6)
 scenario("caret_after_cjk", s7)
+
+def open_close_menu(fd, drain, col=5, row=11):
+    # 右键第二张卡(row≈11) 开菜单 → 点第三项"关闭"（menu y=点击行, item2 = +2 行）
+    os.write(fd, f"\x1b[<2;{col};{row}M\x1b[<2;{col};{row}m".encode())
+    drain(0.8)
+    os.write(fd, f"\x1b[<0;{col};{row + 2}M\x1b[<0;{col};{row + 2}m".encode())
+    drain(0.8)
+
+def s8(fd, drain, open_rename, D):
+    # 菜单点关闭 → 出确认窗 → Esc 取消：tab 必须还在
+    open_close_menu(fd, drain)
+    os.write(fd, b"\x1b")
+    drain(0.6)
+    return len(json.load(open(f"{D}/layout.json"))["tabs"]) == 2
+
+
+def s9(fd, drain, open_rename, D):
+    # 再走一遍并回车确认：目标 tab #2 被关，剩 1 张
+    open_close_menu(fd, drain)
+    os.write(fd, b"\r")
+    drain(1.5)
+    tabs = json.load(open(f"{D}/layout.json"))["tabs"]
+    return len(tabs) == 1 and tabs[0]["id"] == 1
+
+
+scenario("close_confirm_esc", s8)
+scenario("close_confirm_enter", s9)
