@@ -1651,20 +1651,7 @@ fn draw(f: &mut ratatui::Frame, view: &mut View) {
     }
     let pane = Rect::new(side, 0, area.width.saturating_sub(side), area.height);
     f.render_widget(screen_para(view), pane);
-    if let Some((r1, c1, r2, c2)) = view.selection {
-        for row in r1..=r2.min(area.height.saturating_sub(1)) {
-            let from = if row == r1 { c1 } else { side };
-            let to = if row == r2 { c2 } else { area.width.saturating_sub(1) };
-            let mut col = from.max(side);
-            while col <= to && col < area.width {
-                let cell = &mut f.buffer_mut()[(col, row)];
-                let width = unicode_width::UnicodeWidthStr::width(cell.symbol()).max(1) as u16;
-                cell.set_style(cell.style().add_modifier(Modifier::REVERSED));
-                col = col.saturating_add(width);
-            }
-        }
-    }
-    mark_selection(f.buffer_mut(), view.selection, area.width, area.height);
+    mark_selection(f.buffer_mut(), view.selection, area.width, area.height, side);
     if view.prefix {
         let rect = Rect::new(0, area.height.saturating_sub(1), area.width, 1);
         f.render_widget(prefix_bar(), rect);
@@ -1936,7 +1923,9 @@ fn set_selection(view: &mut View, area: (u16, u16, u16, u16), side: u16) {
     view.selection = Some(area);
 }
 
-fn mark_selection(buf: &mut ratatui::buffer::Buffer, selection: Option<(u16, u16, u16, u16)>, cols: u16, rows: u16) {
+/// 把选区涂成反白。`side` = 侧栏宽度：高亮一律不许越过它，否则多行选区会把
+/// 标签栏整片盖掉（用户报）。area 存的是屏幕坐标，中间行从 side 起、首行从锚点起。
+fn mark_selection(buf: &mut ratatui::buffer::Buffer, selection: Option<(u16, u16, u16, u16)>, cols: u16, rows: u16, side: u16) {
     let Some((r1, c1, r2, c2)) = selection else {
         return;
     };
@@ -1944,8 +1933,8 @@ fn mark_selection(buf: &mut ratatui::buffer::Buffer, selection: Option<(u16, u16
         if row >= rows {
             break;
         }
-        let from = if row == r1 { c1 } else { 0 };
-        let to = if row == r2 { c2 } else { cols.saturating_sub(1) };
+        let from = (if row == r1 { c1 } else { side }).max(side);
+        let to = if row == r2 { c2.max(side) } else { cols.saturating_sub(1) };
         let mut col = from;
         while col <= to && col < cols {
             let cell = &mut buf[(col, row)];
@@ -2386,7 +2375,7 @@ fn fit(s: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply, apply_edit_key, begin_rename, compose_rename, copy_toast_rect, del_before, double_click_area, esc_may_continue, fit, is_double_click, memory_line, memory_text, close_confirm_dialog, csi_body_pending, parse_edit_key, rename_caret, rename_dialog, rename_rect, shift_area, slice_row,
+        apply, apply_edit_key, begin_rename, compose_rename, copy_toast_rect, del_before, double_click_area, esc_may_continue, fit, is_double_click, memory_line, memory_text, close_confirm_dialog, csi_body_pending, mark_selection, parse_edit_key, rename_caret, rename_dialog, rename_rect, shift_area, slice_row,
         mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast, render_help,
         sidebar, system_line, task_sched_text, totals_line, word_range, Card, EditKey, Paint, View,
         clear_cells, pop_utf8_char, resolve_tab_input, set_selection, task_detail_lines, task_header, task_panel, task_panel_rect, wiz_schedule,
@@ -2990,6 +2979,41 @@ mod tests {
         // 普通卡：无前缀，空名=清除手动名（恢复自动标题）
         assert_eq!(compose_rename("", " 随便 "), "随便");
         assert_eq!(compose_rename("", ""), "");
+    }
+
+    #[test]
+    fn selection_highlight_never_covers_the_sidebar() {
+        // 多行选区：中间行以前从第 0 列开始涂，把标签栏整片盖掉（用户报）。
+        let area = Rect::new(0, 0, 60, 10);
+        let mut buf = Buffer::empty(area);
+        let side = 26;
+        // 三行选区：首行锚在 pane 内 col 30，末行到 col 40
+        mark_selection(&mut buf, Some((2, 30, 4, 40)), 60, 10, side);
+        let reversed = |x: u16, y: u16| is_reversed(&buf, x, y);
+        for y in 2..=4 {
+            for x in 0..side {
+                assert!(!reversed(x, y), "侧栏 ({x},{y}) 不该被高亮");
+            }
+        }
+        assert!(reversed(35, 3), "中间行的 pane 部分要高亮");
+        assert!(reversed(32, 2) && !reversed(28, 2), "首行只从锚点起");
+        assert!(reversed(40, 4) && !reversed(42, 4), "末行到锚点止");
+        // 锚点异常落在侧栏里也要被夹回来，不许涂到卡片上
+        let mut buf2 = Buffer::empty(area);
+        mark_selection(&mut buf2, Some((1, 3, 3, 50)), 60, 10, side);
+        for y in 1..=3 {
+            for x in 0..side {
+                assert!(!is_reversed(&buf2, x, y), "越界锚点也不许涂侧栏 ({x},{y})");
+            }
+        }
+    }
+
+    /// 反白判定：再加一次 REVERSED 若样式不变，说明本来就有。
+    /// 别用 remove_modifier（它往 sub_modifier 里加，对任何格子都"不相等"），
+    /// 也别和 Style::default() 比（Buffer::empty 的格子带 Color::Reset）。
+    fn is_reversed(buf: &Buffer, x: u16, y: u16) -> bool {
+        let st = buf[(x, y)].style();
+        st.add_modifier(ratatui::style::Modifier::REVERSED) == st
     }
 
     #[test]
