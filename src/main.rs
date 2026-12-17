@@ -81,7 +81,7 @@ fn dispatch() -> Result<(), String> {
         }
         Some("-h") | Some("--help") => {
             println!(
-                "pi-dock\n  打开界面，没有 daemon 时拉起它\n  stop\n  clip-test [文本]  诊断剪贴板链路（写一次再读回比对）\n  --view <名字>   标记这是哪台屏幕，重开后回到它自己的 tab（多屏幕各看各的）\n  --instance <名> 起一套独立的 pi-dock（独立 daemon+layout+socket），本地和远程各一套互不干扰\n  install-hook    装 pi 扩展，让会话自己报路径（需重启 daemon）\n  update            从 GitHub Releases 下载产物→换二进制→重启 daemon→顺带刷新会话扩展 hook（有 tab 在跑会先拦一下）\n  update --handoff      同上但不打断：把 PTY 交给新 daemon\n  update --source       改用本地源码 cargo build（没网、或你改过代码）\n  --version             打印版本号\n  uninstall-hook\n  import-herdr --yes   停掉 Herdr，把 session.json 写成 layout\n  send <tab|名字> <文本>  往目标 pane 的 PTY 注入一行并回车（统一定时任务的手动 fire/调试口）\n  task add|list|rm      定期任务：add <tab> <名字> [--every 6h|--at 09:00] [--queue] [--spawn 'pi --bot x'] <消息...>，到点注入 [dock-task 名字] 头；--spawn = 目标不在线时按该命令拉起新 pane 再补发（离线唤醒）；tasks.json 随 daemon 目录持久\n  watch [任务名...]     订阅任务事件（task.fired/skipped/done/missed，NDJSON 逐行），Ctrl-C 退出\n  install-hook         装/更新 pi 会话扩展（含 (c) 主通道 hook_hello，新版需重启 daemon 才推 task_fire）\n\n界面里 Ctrl+b c 新建终端。在里面自己运行 pi，例如 pi --ssh 170-container:/data/jax"
+                "pi-dock\n  打开界面，没有 daemon 时拉起它\n  stop\n  clip-test [文本]  诊断剪贴板链路（写一次再读回比对）\n  --view <名字>   标记这是哪台屏幕，重开后回到它自己的 tab（多屏幕各看各的）\n  --instance <名> 起一套独立的 pi-dock（独立 daemon+layout+socket），本地和远程各一套互不干扰\n  install-hook    装 pi 会话扩展 + agent 技能（skill），让会话自报路径、agent 会用 task/send\n  update            从 GitHub Releases 下载产物→换二进制→重启 daemon→顺带刷新会话扩展 hook（有 tab 在跑会先拦一下）\n  update --handoff      同上但不打断：把 PTY 交给新 daemon\n  update --source       改用本地源码 cargo build（没网、或你改过代码）\n  --version             打印版本号\n  uninstall-hook\n  import-herdr --yes   停掉 Herdr，把 session.json 写成 layout\n  send <tab|名字> <文本>  往目标 pane 的 PTY 注入一行并回车（统一定时任务的手动 fire/调试口）\n  task add|list|rm      定期任务：add <tab> <名字> [--every 6h|--at 09:00] [--queue] [--spawn 'pi --bot x'] <消息...>，到点注入 [dock-task 名字] 头；--spawn = 目标不在线时按该命令拉起新 pane 再补发（离线唤醒）；tasks.json 随 daemon 目录持久\n  watch [任务名...]     订阅任务事件（task.fired/skipped/done/missed，NDJSON 逐行），Ctrl-C 退出\n  install-hook         装/更新 pi 会话扩展（含 (c) 主通道 hook_hello，新版需重启 daemon 才推 task_fire）\n\n界面里 Ctrl+b c 新建终端。在里面自己运行 pi，例如 pi --ssh 170-container:/data/jax"
             );
             Ok(())
         }
@@ -193,6 +193,10 @@ fn clip_test(given: Option<String>) -> Result<(), String> {
 fn install_hook() -> Result<(), String> {
     let (path, wrote) = pi_dock::hook::install()?;
     println!("{}: {}", if wrote { "已安装" } else { "已是最新" }, path.display());
+    match pi_dock::skill::install() {
+        Ok((sp, sw)) => println!("{}: {}", if sw { "已安装" } else { "已是最新" }, sp.display()),
+        Err(e) => println!("注意：agent 技能未落盘（{e}）"),
+    }
     println!("新开的 pi 会话即用新版：标题上报即时生效；task_fire 长驻通道要等 daemon 重启（或 pi-dock update --handoff）后才会被推。");
     Ok(())
 }

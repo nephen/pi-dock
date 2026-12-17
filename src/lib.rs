@@ -1,6 +1,7 @@
 pub mod daemon;
 pub mod handoff;
 pub mod hook;
+pub mod skill;
 pub mod import_herdr;
 pub mod jsonl;
 pub mod layout;
