@@ -1781,7 +1781,7 @@ fn split_args(raw: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_session_info, bot_name, card_display_name, card_name, hook_owns_session, is_descendant, last_entry_id, merge_title, pane_id_to_tab, parent_of, peer_pid, seq_is_fresh, session_rename_name, shell_arg, shell_quote, split_args};
+    use super::{append_session_info, bot_name, card_display_name, card_name, replay_ansi, screen_text, hook_owns_session, is_descendant, last_entry_id, merge_title, pane_id_to_tab, parent_of, peer_pid, seq_is_fresh, session_rename_name, shell_arg, shell_quote, split_args};
     use crate::proto::{ClientMsg, Inbound};
 
     #[test]
@@ -1867,6 +1867,23 @@ mod tests {
         assert!(append_session_info(&f, "  ").is_none());
         assert_eq!(std::fs::read_to_string(&f).unwrap(), before);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn handoff_screen_export_roundtrips() {
+        // 交接的画面导出必须逐格可重建：cell() 参数写反（按列读当行写）会让新 daemon
+        // 重建成一屏碎片——用户报的"handoff 后乱码"就是这个。
+        let mut p = vt100::Parser::new(6, 24, 0);
+        p.process(b"\r\n\xe4\xb8\xad\xe6\x96\x87\xe8\xa1\xa8\xe6\xa0\xbc\r\n");
+        p.process("┌──┬──┐
+│甲│乙│
+".as_bytes());
+        let lines = screen_text(&p);
+        assert!(lines.iter().any(|l| l.contains("中文表格")), "导出应保留原行文本: {lines:?}");
+        assert!(lines.iter().any(|l| l.contains("│甲│乙│")), "表格线要成行: {lines:?}");
+        let mut q = vt100::Parser::new(6, 24, 0);
+        q.process(replay_ansi(&lines).as_bytes());
+        assert_eq!(screen_text(&q), lines, "重建后逐格一致（含宽字符）");
     }
 
     #[test]
@@ -2319,7 +2336,9 @@ fn screen_text(parser: &vt100::Parser) -> Vec<String> {
         .map(|row| {
             let mut line = String::new();
             for col in 0..cols {
-                if let Some(cell) = screen.cell(col, row) {
+                // vt100 的 cell() 参数是 (row, col)——写反会把画面按列读、当行写，
+                // 交接后新 daemon 重建出的就是一屏打散的碎片（用户报"handoff 后乱码"）。
+                if let Some(cell) = screen.cell(row, col) {
                     line.push_str(&cell.contents());
                 }
             }
