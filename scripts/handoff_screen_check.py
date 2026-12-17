@@ -1,6 +1,7 @@
 # 复现：handoff 前后 client 画面是否变形/丢色（隔离实例，不碰生产）
 import fcntl, json, os, re, select, signal, socket, struct, subprocess, sys, termios, time
-BIN="/root/pi-dock/target/release/pi-dock"; D="/tmp/pd-ho"
+import os
+BIN=os.environ.get("PI_DOCK_BIN","/root/pi-dock/target/release/pi-dock"); D="/tmp/pd-ho"
 ROWS,COLS=30,100
 subprocess.run(["rm","-rf",D]); os.makedirs(D)
 json.dump({"version":1,"next_id":2,"focused":1,"sidebar_visible":True,"sidebar_width":26,

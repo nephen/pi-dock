@@ -9,7 +9,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -281,5 +281,72 @@ fn handoff_never_leaves_orphan_panes_or_importers() {
     }, "停服后仍残留 pi-dock 进程: {:?}", dock_procs(&dir));
 
     drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spawned_daemon_leaves_no_zombie_behind() {
+    // ensure_server_at 走 setsid --fork：daemon 的父进程必须是 init(1)。否则它是界面 client
+    // 的直接子进程，而 client 长命又不 wait —— 每次交接都在进程表里留一个 state=Z 的旧 daemon。
+    // 断言只针对本测试起的那个 pid：并行跑的其它测试有自己的子进程，不能拿"本进程无僵尸"当判据。
+    let dir = std::env::temp_dir().join(format!("pi-dock-it-zombie-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("layout.json"),
+        r#"{"version":1,"next_id":2,"focused":1,"sidebar_visible":true,"sidebar_width":26,"tabs":[{"id":1,"cwd":"/tmp","session":null,"manual_name":null,"auto_title":"t1","args":[]}]}"#,
+    )
+    .unwrap();
+    pi_dock::daemon::ensure_server_at(&dir, Path::new(bin())).expect("ensure_server_at 起不来");
+    // 断言失败也要把它停掉：这个测试自己泄漏 daemon 就太讽刺了（teeth-check 时真漏过三个）。
+    struct StopOnDrop(PathBuf);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            if let Ok(mut s) = UnixStream::connect(self.0.join("pi-dock.sock")) {
+                let _ = s.write_all(b"{\"op\":\"stop\"}\n");
+            }
+            for (pid, _) in dock_procs(&self.0) {
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = StopOnDrop(dir.clone());
+    let docks = dock_procs(&dir);
+    assert_eq!(docks.len(), 1, "应该只有一个 daemon: {docks:?}");
+    let dpid = docks[0].0;
+    let ppid = std::fs::read_to_string(format!("/proc/{dpid}/stat"))
+        .ok()
+        .and_then(|st| st.rsplit_once(')').map(|(_, r)| r.split_whitespace().nth(1).and_then(|p| p.parse::<u32>().ok())))
+        .flatten();
+    if ppid != Some(1) {
+        let who = ppid.map(|p| std::fs::read_to_string(format!("/proc/{p}/cmdline")).unwrap_or_default().replace('\0', " ")).unwrap_or_default();
+        eprintln!("我(test binary)={} daemon={} 其 ppid={:?} 那个进程是: {:?}", std::process::id(), dpid, ppid, who);
+        eprintln!("我的 ppid 链: {:?}", {
+            let mut v = Vec::new(); let mut cur = std::process::id();
+            for _ in 0..6 {
+                let st = std::fs::read_to_string(format!("/proc/{cur}/stat")).unwrap_or_default();
+                let Some((_, r)) = st.rsplit_once(')') else { break };
+                let p = r.split_whitespace().nth(1).and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
+                let c = std::fs::read_to_string(format!("/proc/{cur}/comm")).unwrap_or_default();
+                v.push(format!("{cur}({})", c.trim()));
+                if p == 0 || p == cur { break; }
+                cur = p;
+            }
+            v
+        });
+    }
+    assert_eq!(ppid, Some(1), "daemon 应归 init（setsid --fork 生效），否则交接后会在 client 下挂成僵尸");
+
+    let mut c = UnixStream::connect(dir.join("pi-dock.sock")).unwrap();
+    send(&mut c, r#"{"op":"stop"}"#);
+    drop(c);
+    // 僵尸也有 /proc/<pid>，所以必须等到目录整个消失（被 init 收走）才算干净。
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Path::new(&format!("/proc/{dpid}")).exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!Path::new(&format!("/proc/{dpid}")).exists(), "daemon 退出后 /proc/{dpid} 还在（僵尸没被收走）");
+    assert!(dock_procs(&dir).is_empty(), "还残留 pi-dock 进程: {:?}", dock_procs(&dir));
     let _ = std::fs::remove_dir_all(&dir);
 }

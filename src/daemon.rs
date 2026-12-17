@@ -2632,12 +2632,18 @@ pub fn ensure_server_at(dir: &Path, bin: &Path) -> Result<(), String> {
         return Ok(());
     }
     // setsid before exec so closing the UI terminal does not SIGHUP the daemon.
+    // --fork + 等 setsid 退出：daemon 成为 init 的孩子。少了这步 daemon 就是 client 的
+    // 直接子进程，而界面 client 长命又不 wait —— 交接后旧 daemon 挂成僵尸（state=Z）
+    // 赖在进程表里（本机实测过：每次 handoff 多一个 Z）。
     let mut cmd = Command::new("setsid");
-    cmd.arg(bin).arg("--server").env("PI_DOCK_DIR", dir);
+    cmd.arg("--fork").arg(bin).arg("--server").env("PI_DOCK_DIR", dir);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    cmd.spawn().map_err(|e| e.to_string())?;
+    let status = cmd.status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("setsid 起 daemon 失败: {status}"));
+    }
     for _ in 0..50 {
         if UnixStream::connect(&sock).is_ok() {
             return Ok(());

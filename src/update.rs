@@ -598,8 +598,10 @@ fn begin_handoff(dir: &Path) -> Result<(PathBuf, String), String> {
 }
 
 fn spawn_import(bin: &Path, dir: &Path, handoff_sock: &Path, token: &str) -> Result<(), String> {
+    // --fork + status()：新 daemon 归 init，update 这个短命 caller 不留僵尸子进程。
     let mut cmd = Command::new("setsid");
-    cmd.arg(bin)
+    cmd.arg("--fork")
+        .arg(bin)
         .arg("--import-handoff")
         .arg(handoff_sock)
         .arg(token)
@@ -607,7 +609,10 @@ fn spawn_import(bin: &Path, dir: &Path, handoff_sock: &Path, token: &str) -> Res
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    cmd.spawn().map_err(|e| format!("起新 daemon: {e}"))?;
+    let status = cmd.status().map_err(|e| format!("起新 daemon: {e}"))?;
+    if !status.success() {
+        return Err(format!("setsid 起新 daemon 失败: {status}"));
+    }
     Ok(())
 }
 
