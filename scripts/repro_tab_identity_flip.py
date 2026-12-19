@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """复现「dock-task 把别的 bot spawn 进你的 tab → tab 身份翻转」的最小隔离实验。
 
-用法：python3 scripts/repro_tab_identity_flip.py   （退出码 0 = 复现到翻转）
+用法：python3 scripts/repro_tab_identity_flip.py
+退出码 0 = 发生身份翻转（v0.1.2.52 及以前的行为）；2 = 没翻转（方案 A 修复生效）。
 只碰 /tmp/pd-flip-repro，绝不连生产 socket；收尾只杀 PI_DOCK_DIR 精确等于测试目录的进程。
 
 链条（行号对应 v0.1.2.52 的 src/daemon.rs）：
@@ -23,8 +24,11 @@ import json, os, signal, subprocess, time
 
 BIN = os.environ.get("PI_DOCK_BIN", "/root/.local/bin/pi-dock")
 D = "/tmp/pd-flip-repro"
-OWNER = "/tmp/repro-owner-session.jsonl"   # 原主人（如 pi-dock-dev）的会话
-OTHER = "/tmp/repro-other-session.jsonl"   # 被 --spawn 进来的那个 bot 的会话
+# 会话路径按 pi 的编码规则放在 --root-.pi-agent-bots-<bot>-- 目录下，这样"离线 tab 反解
+# 路径"也能得出身份——和生产事故同形（tab 里坐着 pi-dock-dev，任务却声明 --bot coordinator）。
+SESS = "/tmp/repro-sessions"
+OWNER = SESS + "/--root-.pi-agent-bots-pi-dock-dev--/owner.jsonl"     # tab1 的原主人
+OTHER = SESS + "/--root-.pi-agent-bots-coordinator--/other.jsonl"     # 被 --spawn 进来的 bot
 BOT_PY, BOT_SH = "/tmp/repro_report.py", "/tmp/repro_tab_flip.sh"
 
 
@@ -69,14 +73,15 @@ def cleanup():
         if ("PI_DOCK_DIR=" + D).encode() in e and b"pi-dock" in c:
             os.kill(int(p), signal.SIGTERM)
     time.sleep(0.4)
-    subprocess.run(["rm", "-rf", D, OWNER, OTHER, BOT_PY, BOT_SH])
+    subprocess.run(["rm", "-rf", D, SESS, BOT_PY, BOT_SH])
 
 
 def main():
-    subprocess.run(["rm", "-rf", D]); os.makedirs(D)
+    subprocess.run(["rm", "-rf", D, SESS]); os.makedirs(D)
     write_fake_bot()
-    for f in (OWNER, OTHER):
-        open(f, "w").write('{"type":"session_info","id":"aa000001","parentId":null,"name":"x"}\n')
+    for f, bot in ((OWNER, "pi-dock-dev"), (OTHER, "coordinator")):
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        open(f, "w").write('{"type":"session","cwd":"/root/.pi/agent/bots/%s","id":"aa000001"}\n' % bot)
     json.dump({"version": 1, "next_id": 2, "focused": 1, "sidebar_visible": True, "sidebar_width": 26,
                "tabs": [{"id": 1, "cwd": "/tmp", "session": OWNER, "manual_name": None,
                          "auto_title": "pi-dock-dev · 开发", "args": [], "last_seq": 0}]},
@@ -91,9 +96,10 @@ def main():
         time.sleep(0.2)
     time.sleep(2.0)
     print("① tab1 起始 session =", json.load(open(D + "/layout.json"))["tabs"][0]["session"])
-    subprocess.run([BIN, "task", "add", "1", "tidy-X", "--every", "5s", "--spawn", BOT_SH, "msg"],
+    # spawn argv 里的 --bot 才是任务主人的声明（daemon 从这里取身份锚）
+    subprocess.run([BIN, "task", "add", "1", "tidy-coordinator", "--every", "5s", "--spawn", BOT_SH + " --bot coordinator", "msg"],
                    env=env, capture_output=True)
-    print("② 已加 tidy-X（tab=1，--spawn 假 bot）；杀掉 tab1 pane 触发离线唤醒")
+    print("② 已加 tidy-coordinator（tab=1=pi-dock-dev 的 tab，--spawn 声明 --bot coordinator）；杀 tab1 pane 触发离线唤醒")
     for p in panes():
         os.kill(p, signal.SIGKILL)
     flip = None
@@ -106,11 +112,13 @@ def main():
     print("③ session 现在 =", t["session"], "| last_seq =", t.get("last_seq"))
     print("   ★ 身份翻转:", "是（%ds）" % flip if flip else "否")
     for line in open(D + "/pi-dock.log", errors="replace").read().splitlines():
-        if "拉起" in line or "spawning" in line:
-            print("   log:", line[:120])
+        if any(k in line for k in ("拉起", "spawning", "自愈改指", "tab-identity-changed", "不注入")):
+            print("   log:", line[:130])
+    print("   判读：翻转=修复前的行为（v0.1.2.52 及以前）；不翻转+日志有『自愈改指』或『不注入』=方案 A 生效")
     cleanup()
     print("④ 清理完毕")
-    return 0 if flip else 1
+    # 退出码：0 = 发生了身份翻转（旧版行为）；2 = 没翻转（修复生效）
+    return 0 if flip else 2
 
 
 if __name__ == "__main__":

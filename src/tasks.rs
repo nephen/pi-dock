@@ -24,6 +24,16 @@ pub struct Task {
     /// 每天本地时刻 "HH:MM"。
     #[serde(default)]
     pub at: Option<String>,
+    /// 身份锚（方案 A）：bot 卡记 bot 名——它跨 /new-session 稳定，是"这个 tab 里跑的是谁"
+    /// 的唯一可靠键。fire/wake_spawn 前校验，不符就 missed:tab-identity-changed 并按 bot 名
+    /// 自愈重解析（任务跟人走，不跟编号走）。空 = 老任务（v52 及以前写的 tasks.json），
+    /// 不校验、行为不变。
+    #[serde(default)]
+    pub bot: Option<String>,
+    /// add 时目标 tab 的 session 路径，只做诊断与双写守卫的参照，不用来拦普通任务
+    /// （用户在同一 tab 里 /new 换会话是合法的，拦了就是误杀）。
+    #[serde(default)]
+    pub session: Option<String>,
     /// 选中日 "w1,3,5"（每周，周一=1…周日=7）或 "m1,15"（每月几号；当月没这天则跳过，
     /// 如 31 号在 2 月不触发）。必配 at。None=每天（只有 at）或纯间隔（只有 every）。
     #[serde(default)]
@@ -179,6 +189,41 @@ pub fn next_daily(h: u32, m: u32, from_ms: u64) -> Option<u64> {
     epoch_ms_of(tm)
 }
 
+/// 从 spawn argv 里取"这个任务是给谁的"：`pi --bot coordinator --new-session` → coordinator。
+/// spawn 命令是任务主人最可靠的声明——比"目标 tab 此刻坐着谁"可靠（事故就是任务建在了
+/// 别人的 tab 上，按 tab 记锚会把锚记成受害者）。
+pub fn bot_from_spawn(argv: &str) -> Option<String> {
+    let args: Vec<&str> = argv.split_whitespace().collect();
+    for (i, a) in args.iter().enumerate() {
+        if *a == "--bot" {
+            return args.get(i + 1).map(|s| s.to_string()).filter(|s| !s.is_empty());
+        }
+        if let Some(v) = a.strip_prefix("--bot=") {
+            return (!v.is_empty()).then(|| v.to_string());
+        }
+    }
+    None
+}
+
+/// 身份判定：任务的 bot 锚 vs tab 当前实际 bot。
+pub enum Identity {
+    /// 一致，或无从判断（老任务/pane 只是 shell）——照常 fire。
+    Ok,
+    /// tab 已被别的 bot 占据：不许往里注入（会串门，还会让新 bot 用别人的 tab 号上报，
+    /// 把 layout.session 改写掉=身份永久翻转，见 scripts/repro_tab_identity_flip.py）。
+    Mismatch,
+}
+
+pub fn identity_verdict(task_bot: Option<&str>, current_bot: Option<&str>) -> Identity {
+    match (task_bot, current_bot) {
+        (Some(a), Some(b)) if a != b => Identity::Mismatch,
+        // 任务没记身份（老任务）但 tab 现在是某个 bot 的：同样不许注入。
+        (None, Some(_)) => Identity::Mismatch,
+        // pane 只是 shell / 未启动 / 身份相同：放行（离线唤醒正是要在这种情况下拉起本人）。
+        _ => Identity::Ok,
+    }
+}
+
 /// 校验 spec 并生成可入库的 Task。at 非法、every 过短、双空日程都在这里拦下。
 pub fn new_task(name: &str, tab: u64, message: &str, every_ms: Option<u64>, at: Option<&str>, on: Option<&str>, when_idle: &str, spawn: Option<&str>, now: u64) -> Result<Task, String> {
     let name = name.trim();
@@ -227,6 +272,8 @@ pub fn new_task(name: &str, tab: u64, message: &str, every_ms: Option<u64>, at: 
         every_ms,
         at: at_s,
         on: on_s,
+        bot: None,
+        session: None,
         when_idle: wi.to_string(),
         spawn: spawn_s,
         next_ms,
@@ -235,6 +282,15 @@ pub fn new_task(name: &str, tab: u64, message: &str, every_ms: Option<u64>, at: 
         paused: false,
         spawn_wait: None,
     })
+}
+
+impl Task {
+    /// 身份锚由 daemon 在 TaskAdd 时按目标卡的真实身份填（单一权威，socket/CLI 两条入口都覆盖）。
+    pub fn with_identity(mut self, bot: Option<String>, session: Option<String>) -> Self {
+        self.bot = bot.filter(|s| !s.is_empty());
+        self.session = session.filter(|s| !s.is_empty());
+        self
+    }
 }
 
 /// fire/skip/miss 之后的下次排期。interval 不补跑宕机期间漏掉的轮次
@@ -354,7 +410,7 @@ mod tests {
             message: "m".into(),
             every_ms: Some(60_000),
             at: Some("09:00".into()),
-            on: None, when_idle: "skip".into(),
+            on: None, bot: None, session: None, when_idle: "skip".into(),
             spawn: None,
             next_ms: 0,
             last_fire_ms: None,

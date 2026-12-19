@@ -2625,7 +2625,7 @@ mod tests {
         // 面板/详情的排期文本必须走 tasks::sched_text，否则周任务会被显示成「每天 09:00」。
         let mk = |on: Option<&str>, at: &str| Task {
             name: "x".into(), tab: 1, message: "m".into(), every_ms: None, at: Some(at.into()),
-            on: on.map(|s| s.to_string()), when_idle: "skip".into(), spawn: None, next_ms: 0,
+            on: on.map(|s| s.to_string()), bot: None, session: None, when_idle: "skip".into(), spawn: None, next_ms: 0,
             last_fire_ms: None, last_result: String::new(), paused: false, spawn_wait: None,
         };
         assert_eq!(task_sched_text(&mk(Some("w1,5"), "09:00")), "每周 周1,周5 09:00");
@@ -2690,8 +2690,8 @@ mod tests {
         let mut view = View::new();
         view.task_panel = true;
         view.tasks = vec![
-            Task { name: "早会".into(), tab: 3, message: "m".into(), every_ms: None, at: Some("09:00".into()), on: None, when_idle: "skip".into(), spawn: None, next_ms: 1, last_fire_ms: None, last_result: "done".into(), paused: false, spawn_wait: None },
-            Task { name: "巡检".into(), tab: 8, message: "m".into(), every_ms: Some(1_800_000), at: None, on: None, when_idle: "skip".into(), spawn: None, next_ms: 2, last_fire_ms: None, last_result: "skipped:busy".into(), paused: true, spawn_wait: None },
+            Task { name: "早会".into(), tab: 3, message: "m".into(), every_ms: None, at: Some("09:00".into()), on: None, bot: None, session: None, when_idle: "skip".into(), spawn: None, next_ms: 1, last_fire_ms: None, last_result: "done".into(), paused: false, spawn_wait: None },
+            Task { name: "巡检".into(), tab: 8, message: "m".into(), every_ms: Some(1_800_000), at: None, on: None, bot: None, session: None, when_idle: "skip".into(), spawn: None, next_ms: 2, last_fire_ms: None, last_result: "skipped:busy".into(), paused: true, spawn_wait: None },
         ];
         view.task_sel = 1;
         view.task_wiz = 3;
@@ -2760,7 +2760,7 @@ mod tests {
             message: "把本周渠道数据拉一遍，按选题库格式写复盘要点并推送到微信，注意脱敏服务器信息".into(),
             every_ms: None,
             at: Some("21:00".into()),
-            on: None, when_idle: "skip".into(),
+            on: None, bot: None, session: None, when_idle: "skip".into(),
             spawn: None,
             next_ms: 1,
             last_fire_ms: Some(2),

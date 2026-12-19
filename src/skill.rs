@@ -42,9 +42,11 @@ pi-dock stop               # 停 daemon（会打断所有 tab，慎）
 - tab 寻址：id、bot 名、显示名都行；优先级 bot名精确 > bot名子串 > 显示名精确 > 显示名子串。
 - 排期：`--at 09:00` 每天本地时刻；`--weekly 1,3,5 --at 09:00` 每周选中日（周一=1…周日=7）；`--monthly 1,15 --at 09:00` 每月几号（当月无此日则跳过，如 31 号遇 2 月顺延到 3 月）；`--every 6h`（s/m/h/d）间隔；都不给 = 一次性（配合手动或 --spawn）。--weekly/--monthly 必须配 --at。
 - 到点行为：往目标会话注入一条 custom 消息，首行 `[dock-task 任务名]`；**bot 端约定：这类消息是调度任务不是人话，不要写进记忆**。
+- 身份锚（v0.1.2.53 起）：add 时自动记下任务的主人——优先取 `--spawn` 里 `--bot <名>` 声明的 bot，其次取目标 tab 当时的身份。fire 前校验：tab 里坐的不是本人就**绝不注入**，记 `missed:tab-identity-changed` 并按 bot 名自愈改指到本人所在 tab（事件 `task.retargeted`，tasks.json 的 tab 字段随之更新）；找不到唯一的本人 tab（比如两个 tab 都声称是同一个 bot）就本轮不投递、不暂停，下个排期再试并 loud log。老 tasks.json 没锚的，daemon 启动时按 tab 当时身份补锚。
 - 目标正忙：默认 skip（记 missed）；`--queue` 排队等空闲。
 - 目标不在线：带 `--spawn` 才拉起新会话补发（离线唤醒）；不带则记 missed。
 - done 回执由 pane 内 pi 的 pi-dock 扩展在回合落定时发；`task list` 的"上次结果"即对账依据。
+- 双写守卫：同一个会话 jsonl 已被别的**活** tab 持有时，daemon 拒绝再记第二个写者（上报侧拒绝改写 layout.session、resume 侧只起裸 shell），并写日志——两个 pane 各 `pi --session` 同一文件会让会话树状态分叉。
 - 任务持久化在 `$PI_DOCK_DIR/tasks.json`，daemon 重启自动续排。
 - `task list` 与界面面板显示的是同一份人话排期（每周 周1,周3 09:00 / 每月 1,15日 09:00 / 每天 09:00 / 每 1h）；界面新建向导第 3 步也认「周1,3,5 09:00」「月1 09:00」。
 
@@ -123,7 +125,7 @@ mod tests {
     #[test]
     fn skill_doc_covers_the_cli_surface() {
         // 与 main.rs 帮助同步的最低集合：漏了就是文档欠账（联调踩过"文档≠实现"的坑）。
-        for token in ["task add", "send <", "watch", "update --handoff", "dock-task", "--spawn", "--queue", "--weekly", "--monthly", "PI_DOCK_DIR", "maintained-by: pi-dock"] {
+        for token in ["task add", "send <", "watch", "update --handoff", "dock-task", "--spawn", "--queue", "--weekly", "--monthly", "missed:tab-identity-changed", "task.retargeted", "PI_DOCK_DIR", "maintained-by: pi-dock"] {
             assert!(SOURCE.contains(token), "skill 缺 {token}");
         }
         assert!(SOURCE.starts_with("---\nname: pi-dock"), "frontmatter 首行必须是 ---");

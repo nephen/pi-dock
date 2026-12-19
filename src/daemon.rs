@@ -272,6 +272,7 @@ pub fn run_server_at(dir: &Path, start: Start) -> Result<(), String> {
     let sock_path = dir.join(SOCK_NAME);
     // 任务不随交接传 fd，新 daemon 从目录里接着读：重启/升级后续跑就是这条保证。
     world.tasks = tasks::load(dir);
+    world.backfill_task_identity();
     let _ = fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path).map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -458,8 +459,18 @@ impl World {
         let reader = pty::dup_file(master.as_raw_fd())?;
         drop(pty.slave);
         if let Some(path) = session.as_deref().filter(|path| Path::new(path).is_file()) {
-            let line = format!("{} --session {}\n", shell_arg(&pi_bin()), shell_arg(path));
-            let _ = writer.write_all(line.as_bytes());
+            // 双写守卫：别的**活** tab 已经在跑这个会话文件 → 不再起第二个写者，只给一个裸 shell。
+            // 两个 pane 各 `pi --session` 同一 jsonl 会让树状态（leaf/branch）读改写分叉。
+            let dup = self.tabs.iter().any(|(other, _)| {
+                *other != id
+                    && self.layout.tabs.iter().any(|t| t.id == *other && t.session.as_deref() == Some(path))
+            });
+            if dup {
+                self.log(&format!("tab #{id} 要 resume 的会话已被别的活 tab 持有，只起裸 shell 防双写: {path}"));
+            } else {
+                let line = format!("{} --session {}\n", shell_arg(&pi_bin()), shell_arg(path));
+                let _ = writer.write_all(line.as_bytes());
+            }
         }
         start_reader(reader, pause.clone(), self.tx.clone(), id);
         self.tabs.insert(
@@ -787,6 +798,101 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
 
     /// 15ms 主循环里顺便到点触发：只碰 PTY 写端，不注册 client、不动布局。
     /// (c) 主通道（hook 长驻 + task_fire）在 P2 接入时只换这里的 fire 动作，排期/记账不动。
+    /// tab 当前实际在跑哪个 bot（None = 不是 bot / 只是 shell）。
+    /// 与卡片 bot_name 同源（summary.cwd 由 load_summary 从会话 jsonl 的 cwd 行填），不另外猜。
+    fn current_bot_of(&self, id: u64) -> Option<String> {
+        self.tabs.get(&id).and_then(|t| bot_name(&t.summary.cwd))
+    }
+
+    /// 身份判定用的 bot：活 tab 看 summary.cwd；pane 不在（离线/未启动）时从 layout 记的
+    /// session 路径反解——否则"我的 pi 刚退出、tab 只剩 shell"这种最该拦的时刻反而放行。
+    fn tab_bot(&self, id: u64) -> Option<String> {
+        self.current_bot_of(id).or_else(|| {
+            self.layout
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.session.as_deref())
+                .and_then(bot_of_session_path)
+        })
+    }
+
+    /// 按 bot 名找它真正的 tab（方案 A 的自愈重解析）。**多个 tab 都声称是同一个 bot 时拒绝猜**：
+    /// 依次看"恰好一个活着且有 hook"→"恰好一个活着"→"恰好一个 last_report 更新"，仍并列就
+    /// 返回 None 让任务本轮 missed——生产上 tab33/tab36 同为 coordinator 就是这个形态，
+    /// 随便挑一个等于继续串门。候选取自 layout（含未启动的 tab），身份判定走 tab_bot。
+    fn find_tab_by_bot(&self, bot: &str) -> Option<u64> {
+        let hits: Vec<(u64, bool, bool, Option<Instant>)> = self
+            .layout
+            .tabs
+            .iter()
+            .filter(|t| self.tab_bot(t.id).as_deref() == Some(bot))
+            .map(|t| {
+                (
+                    t.id,
+                    self.tabs.contains_key(&t.id),
+                    self.hooks.contains_key(&t.id),
+                    self.tabs.get(&t.id).and_then(|x| x.last_report),
+                )
+            })
+            .collect();
+        match hits.len() {
+            0 => None,
+            1 => Some(hits[0].0),
+            _ => {
+                let uniq = |pick: &dyn Fn(&(u64, bool, bool, Option<Instant>)) -> bool| -> Option<u64> {
+                    let mut it = hits.iter().filter(|h| pick(h));
+                    let first = it.next()?;
+                    it.next().is_none().then_some(first.0)
+                };
+                uniq(&|h| h.1 && h.2).or_else(|| uniq(&|h| h.1)).or_else(|| {
+                    let mut sorted = hits.clone();
+                    sorted.sort_by(|a, b| b.3.cmp(&a.3).then(a.0.cmp(&b.0)));
+                    match (sorted[0].3, sorted[1].3) {
+                        (Some(a), Some(b)) if a != b => Some(sorted[0].0),
+                        _ => None,
+                    }
+                })
+            }
+        }
+    }
+
+    /// 升级兼容：老 tasks.json 没有身份锚。启动时按 tab **当时的真实身份**补锚（谁在里面就认谁），
+    /// 否则升级后所有夜间任务会因为"无锚 + tab 是 bot"集体 missed:tab-identity-changed。
+    /// 补不上的（tab 只是 shell / 普通会话）留空——之后若有 bot 搬进来，(None, Some) 规则会拦住注入。
+    fn backfill_task_identity(&mut self) {
+        let fills: Vec<(usize, Option<String>, Option<String>)> = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.bot.is_none() && t.session.is_none())
+            .map(|(i, t)| {
+                let sess = self.layout.tabs.iter().find(|x| x.id == t.tab).and_then(|x| x.session.clone());
+                // 与 TaskAdd 同一规则：spawn argv 声明的主人才是锚，tab 当前身份只是兜底
+                // （事故形态就是任务建在了别人的 tab 上，按 tab 记锚会记成受害者）。
+                let bot = t.spawn.as_deref().and_then(tasks::bot_from_spawn).or_else(|| self.tab_bot(t.tab));
+                (i, bot, sess)
+            })
+            .filter(|(_, bot, sess)| bot.is_some() || sess.is_some())
+            .collect();
+        if fills.is_empty() {
+            return;
+        }
+        let mut lines = Vec::new();
+        for (i, bot, sess) in fills {
+            if let Some(t) = self.tasks.get_mut(i) {
+                lines.push(format!("task {}: 补身份锚 bot={bot:?}（按 tab #{} 当前身份）", t.name, t.tab));
+                t.bot = bot;
+                t.session = sess;
+            }
+        }
+        for l in lines {
+            self.log(&l);
+        }
+        self.dirty_tasks = true;
+        let _ = tasks::save_tasks(&self.path, &self.tasks);
+    }
+
     fn tick_tasks(&mut self) {
         let now = tasks::now_ms();
         // acked 条目等 done 对账；done 丢了就成僵尸——15min TTL 回收。
@@ -860,6 +966,41 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
                 (t.tab, t.name.clone(), t.message.clone(), t.when_idle == "queue", t.when_idle.clone())
             };
             let has_spawn = self.tasks[i].spawn.is_some();
+            // 身份闸门（方案 A）：tab 里跑的不是任务的主人 → 绝不注入、绝不 spawn 进去。
+            // 少了这道闸，--spawn 会把别的 bot 拉进这个 tab，新 pi 继承 PI_DOCK_PANE_ID 后
+            // 用别人的 tab 号上报自己的 session，layout 里的身份就被永久改写（串门+双写）。
+            let cur_bot = self.tab_bot(tab_id);
+            let task_bot = self.tasks[i].bot.clone();
+            if matches!(tasks::identity_verdict(task_bot.as_deref(), cur_bot.as_deref()), tasks::Identity::Mismatch) {
+                match task_bot.as_deref().and_then(|b| self.find_tab_by_bot(b)) {
+                    Some(new_id) if new_id != tab_id => {
+                        self.tasks[i].tab = new_id;
+                        self.dirty_tasks = true;
+                        self.dirty_layout = true;
+                        self.log(&format!(
+                            "task {name}: tab #{tab_id} 现在是 {} 的，任务属于 {} → 自愈改指 tab #{new_id}",
+                            cur_bot.as_deref().unwrap_or("别的 bot"),
+                            task_bot.as_deref().unwrap_or("?")
+                        ));
+                        self.push_event("task.retargeted", &name, new_id, 0, &format!("from:{tab_id}"));
+                        continue; // 不 reschedule：next_ms 仍在过去，下一轮立刻在正确的 tab 上 fire
+                    }
+                    _ => {
+                        self.log(&format!(
+                            "task {name}: tab #{tab_id} 现在是 {}，任务属于 {}，且找不到唯一的本人 tab → 本轮不注入（不暂停，下个排期再试）",
+                            cur_bot.as_deref().unwrap_or("别的 bot"),
+                            task_bot.as_deref().unwrap_or("未记身份的老任务")
+                        ));
+                        let t = &mut self.tasks[i];
+                        t.last_result = "missed:tab-identity-changed".into();
+                        tasks::reschedule(t, now);
+                        self.dirty_tasks = true;
+                        self.push_event("task.missed", &name, tab_id, 0, "tab-identity-changed");
+                        log_lines.push(format!("task {name} -> tab #{tab_id}: missed:tab-identity-changed"));
+                        continue;
+                    }
+                }
+            }
             let pane_dead = matches!(self.tabs.get(&tab_id), Some(tab) if tab.state.contains("已退出"));
             let tab_gone = !self.tabs.contains_key(&tab_id) && !self.layout.tabs.iter().any(|t| t.id == tab_id);
             let (result, pause) = if (pane_dead || tab_gone) && has_spawn {
@@ -1178,6 +1319,17 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
             ) {
                 Err(e) => json!({"op": "ack", "ok": false, "error": e}),
                 Ok(mut t) => {
+                    // 身份锚（方案 A）：按目标 tab 的**真实身份**填，不信发送方——
+                    // CLI 与 socket 两条入口都覆盖，老客户端发来的无锚任务也在这里补上。
+                    if t.bot.is_none() && t.session.is_none() {
+                        let bot = t
+                            .spawn
+                            .as_deref()
+                            .and_then(tasks::bot_from_spawn)
+                            .or_else(|| self.tab_bot(t.tab));
+                        let sess = self.layout.tabs.iter().find(|x| x.id == t.tab).and_then(|x| x.session.clone());
+                        t = t.with_identity(bot, sess);
+                    }
                     // next_ms 以 daemon 自己算的为准：不信任发送方时钟。
                     if self.tasks.iter().any(|x| x.name == t.name) {
                         json!({"op": "ack", "ok": false, "error": format!("任务名 {} 已占用", t.name)})
@@ -1411,17 +1563,32 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
             return; // 不是这个 tab 的子孙进程发的，当伪造丢掉
         }
         let mut fresh = false;
+        // 双写守卫的准备：活着的 tab 各自持着哪个 session（在可变借用 layout 之前取好）。
+        let live_sessions: Vec<(u64, Option<String>)> = self
+            .tabs
+            .keys()
+            .filter_map(|tid| self.layout.tabs.iter().find(|t| &t.id == tid).map(|t| (t.id, t.session.clone())))
+            .collect();
+        let mut refused_dup: Option<String> = None;
         if let Some(meta) = self.layout.tabs.iter_mut().find(|t| t.id == id) {
             if !seq_is_fresh(params.seq, meta.last_seq) {
                 return;
             }
             meta.last_seq = params.seq.unwrap_or(meta.last_seq);
             if let Some(path) = params.agent_session_path.as_deref().filter(|p| Path::new(p).is_file()) {
-                if meta.session.as_deref() != Some(path) {
+                // 同一个会话文件已经被另一个**活着的** tab 持有 → 拒绝改写：两个 pane 各自
+                // `pi --session` 同一 jsonl 会让树状态（leaf/branch）读改写分叉，会话历史错乱。
+                // 宁可这张卡暂时不显示会话名，也不制造第二个写者。
+                if live_sessions.iter().any(|(other, s)| *other != id && s.as_deref() == Some(path)) {
+                    refused_dup = Some(path.to_string());
+                } else if meta.session.as_deref() != Some(path) {
                     meta.session = Some(path.to_string());
                     fresh = true;
                 }
             }
+        }
+        if let Some(path) = refused_dup {
+            self.log(&format!("tab #{id} 上报的会话已被别的活 tab 持有，拒绝改写（防同会话双 pane 双写）: {path}"));
         }
         if fresh {
             self.dirty_layout = true;
@@ -1553,12 +1720,32 @@ fn nearest_view(views: &std::collections::HashMap<String, u64>, cols: u16) -> Op
         let next = jsonl::read_summary(Path::new(&path));
         let changed = next != tab.summary;
         let name = next.session_name.clone();
+        let new_bot = bot_name(&next.cwd);
         tab.summary = next;
         if !name.is_empty() {
             if let Some(meta) = self.layout.tabs.iter_mut().find(|t| t.id == id) {
                 if meta.auto_title.is_empty() {
                     meta.auto_title = name;
                 }
+            }
+        }
+        // 身份纠偏（coordinator 拍板连带做）：tab 的 bot 变了而手动名还挂着旧 bot 前缀
+        // （生产活标本：tab36 显示「pi-dock-dev · pi-dock开发」，实际坐的是 coordinator），
+        // 就是显示名与身份脱钩 → 清掉手动名，让卡片回落到自动链（bot · 会话名），并 loud log。
+        if let Some(b) = new_bot.as_deref() {
+            let stale = self
+                .layout
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.manual_name.clone())
+                .filter(|m| m.split_once(" · ").is_some_and(|(prefix, _)| prefix != b));
+            if let Some(manual) = stale {
+                if let Some(meta) = self.layout.tabs.iter_mut().find(|t| t.id == id) {
+                    meta.manual_name = None;
+                }
+                self.dirty_layout = true;
+                self.log(&format!("tab #{id} 现在是 bot {b}，手动名「{manual}」前缀不符 → 已清除，回落自动命名"));
             }
         }
         changed
@@ -1790,7 +1977,7 @@ fn split_args(raw: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_session_info, bot_name, card_display_name, card_name, replay_ansi, screen_styled, hook_owns_session, is_descendant, last_entry_id, merge_title, pane_id_to_tab, parent_of, peer_pid, seq_is_fresh, session_rename_name, shell_arg, shell_quote, split_args};
+    use super::{append_session_info, bot_name, bot_of_session_path, card_display_name, card_name, replay_ansi, screen_styled, hook_owns_session, is_descendant, last_entry_id, merge_title, pane_id_to_tab, parent_of, peer_pid, seq_is_fresh, session_rename_name, shell_arg, shell_quote, split_args};
     use crate::proto::{ClientMsg, Inbound};
 
     #[test]
@@ -1920,6 +2107,16 @@ mod tests {
         }
         // 行尾空白不带样式（导出体积与折行风险）
         assert!(!lines[0].ends_with(' '), "尾部空格要裁掉");
+    }
+
+    #[test]
+    fn bot_of_session_path_decodes_pi_session_dirs() {
+        assert_eq!(
+            bot_of_session_path("/root/.pi/agent/sessions/--root-.pi-agent-bots-coordinator--/2026-12-15T19-20-04-646Z_01a27b25.jsonl").as_deref(),
+            Some("coordinator")
+        );
+        assert_eq!(bot_of_session_path("/root/.pi/agent/sessions/--root--/x.jsonl"), None, "普通会话不是 bot");
+        assert_eq!(bot_of_session_path("relative/x.jsonl"), None);
     }
 
     #[test]
@@ -2160,6 +2357,17 @@ fn card_display_name(
         .or_else(|| card_name(auto_title, session_name, name_cwd, bot.as_deref(), from_hook))
         .or_else(|| bot)
         .unwrap_or_else(|| id.to_string())
+}
+
+/// 从会话文件路径反解 bot 名：pi 把 cwd 编码成 sessions 目录名（`/`→`-`，首尾补 `-`），
+/// bot 会话形如 `…/sessions/--root-.pi-agent-bots-coordinator--/xxx.jsonl`。
+/// shortcut: 只认「-bots- 与结尾 -- 之间」这一段；bot 名里若自带 "-bots-" 会解错，
+/// 而 bot 名规则是小写字母数字-_，实际不可能，升级方向是读 jsonl 的 cwd 行。
+fn bot_of_session_path(path: &str) -> Option<String> {
+    let dir = Path::new(path).parent()?.file_name()?.to_string_lossy();
+    let rest = dir.rsplit_once("-bots-")?.1;
+    let name = rest.strip_suffix("--").unwrap_or(rest);
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// bot 会话的原始 cwd 是 ~/.pi/agent/bots/<name>（pi 把 bot 目录当工作目录）。卡片名
