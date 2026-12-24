@@ -713,6 +713,33 @@ fn take_input(
             }
             continue;
         }
+        // 括号粘贴（?2004h 已开）：整段原样交给当前 pane，内容里的 0x02/\x1b[<…M
+        // 一律不再进快捷键/鼠标解析——粘一段带 Ctrl+b 或 SGR 序列的文本曾被拆着
+        // 当按键吃（误触前缀、侧栏焦点乱跳）。
+        if let Some(step) = paste_step(pending, stall) {
+            match step {
+                // 没收齐必须 return 交还外层补字节：stall 是进本函数时的快照，
+                // 原地 continue 永远等不来更新。
+                PasteStep::Wait => return Ok(false),
+                PasteStep::Drain(len) => {
+                    let seq: Vec<u8> = pending.drain(..len).collect();
+                    forward(sock, &seq)?;
+                    continue;
+                }
+                PasteStep::FlushAll => {
+                    // 起始标出现后两拍仍等不到 201~（终端断在半路/不支持）：
+                    // 照旧整段直通，宁可花字不误解析成键。
+                    let seq: Vec<u8> = pending.drain(..).collect();
+                    forward(sock, &seq)?;
+                    continue;
+                }
+            }
+        }
+        if PASTE_START.starts_with(pending) && stall < 2 {
+            // 连起始标都没收齐（读边界切在 "\x1b[2" 这类半截）：return 等续字节。
+            // 两拍凑不齐就不是粘贴，落回原分支（裸 ESC 语义不变）。
+            return Ok(false);
+        }
         if view.prefix {
             let byte = pending.remove(0);
             view.prefix = false;
@@ -803,7 +830,11 @@ fn take_input(
                 // 等了两拍还补不齐：不是拆分，是坏字节，直通总比吞键好。
                 forward(sock, &bytes[n..])?;
             } else {
+                // 半成品必须 return 交还外层：stall 在本函数内不更新，
+                // splice 回同缓冲再 continue 是原地死循环——take_input 永不返回，
+                // 外层读不到 stdin，键堆积在 tty（用户报的「卡在 take_input」）。
                 pending.splice(0..0, bytes[n..].iter().copied());
+                return Ok(false);
             }
         }
     }
@@ -818,6 +849,29 @@ fn esc_may_continue(pending: &[u8], stall: u8) -> bool {
 
 fn mouse_prefix(buf: &[u8]) -> bool {
     b"\x1b[<".starts_with(buf) || buf.starts_with(b"\x1b[<")
+}
+
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+#[derive(Debug)]
+enum PasteStep {
+    Wait,
+    Drain(usize),
+    FlushAll,
+}
+
+/// 已见完整起始标时的处置（纯函数便于钉测试）；起始标本身没收齐的情形
+/// 在 take_input 里用 PASTE_START.starts_with 兜，不进这里。
+fn paste_step(buf: &[u8], stall: u8) -> Option<PasteStep> {
+    if !buf.starts_with(PASTE_START) {
+        return None;
+    }
+    match buf[PASTE_START.len()..].windows(PASTE_END.len()).position(|w| w == PASTE_END) {
+        Some(rel) => Some(PasteStep::Drain(PASTE_START.len() + rel + PASTE_END.len())),
+        None if stall < 2 => Some(PasteStep::Wait),
+        None => Some(PasteStep::FlushAll),
+    }
 }
 
 /// 弹窗（快捷键 / 右键菜单）打开时，这段输入该不该当按键吃。裸 ESC 也是 SGR 鼠标序列
@@ -2376,7 +2430,7 @@ fn fit(s: &str, width: usize) -> String {
 mod tests {
     use super::{
         apply, apply_edit_key, begin_rename, compose_rename, copy_toast_rect, del_before, double_click_area, esc_may_continue, fit, is_double_click, memory_line, memory_text, close_confirm_dialog, csi_body_pending, mark_selection, parse_edit_key, rename_caret, rename_dialog, rename_rect, shift_area, slice_row,
-        mouse_prefix, overlay_takes_key, pane_mouse_report, render_copy_toast, render_help,
+        mouse_prefix, overlay_takes_key, pane_mouse_report, paste_step, PasteStep, PASTE_START, render_copy_toast, render_help,
         sidebar, system_line, task_sched_text, totals_line, word_range, Card, EditKey, Paint, View,
         clear_cells, pop_utf8_char, resolve_tab_input, set_selection, task_detail_lines, task_header, task_panel, task_panel_rect, wiz_schedule,
         complete_utf8_len, menu_hit, tab_menu,
@@ -2931,6 +2985,24 @@ mod tests {
                 assert_ne!(buf[(col, row)].symbol(), "X", "toast ({col},{row}) 透出底下的内容");
             }
         }
+    }
+
+    #[test]
+    fn bracketed_paste_forwarded_whole_not_parsed() {
+        // 粘贴内容里夹 Ctrl+b 和整条 SGR 鼠标序：必须识别成一整段直通（带标记，
+        // pane 里的 pi 自己开 2004 会按粘贴处理），内部字节不得进快捷键/鼠标解析。
+        let buf = b"\x1b[200~a\x02\x1b[<0;5;5Mz\x1b[201~tail";
+        match paste_step(buf, 0) {
+            Some(PasteStep::Drain(n)) => assert_eq!(n, buf.len() - 4, "只吃 201~ 为止，tail 留给下一轮"),
+            other => panic!("完整粘贴应 Drain， got {other:?}"),
+        }
+        assert!(matches!(paste_step(b"\x1b[200~\x1b[201~", 0), Some(PasteStep::Drain(12))));
+        // 尾标未到：两拍内等续字节，两拍后整段直通（不得落回逐字节按键解析）。
+        assert!(matches!(paste_step(b"\x1b[200~abc", 0), Some(PasteStep::Wait)));
+        assert!(matches!(paste_step(b"\x1b[200~abc", 2), Some(PasteStep::FlushAll)));
+        // 鼠标序/普通键不受影响；半截起始标由 take_input 里的 starts_with 分支兜。
+        assert!(paste_step(b"\x1b[<0;1;1M", 0).is_none());
+        assert!(PASTE_START.starts_with(b"\x1b[20"));
     }
 
     #[test]
