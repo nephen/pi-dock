@@ -131,13 +131,21 @@ function connectHook() {
   sock.unref?.();
 }
 
-function fireTask(p) {
+async function fireTask(p) {
   const { task, seq: fireSeq, message, when_idle } = p;
   if (!task || typeof fireSeq !== "number" || typeof message !== "string") return;
   if (busy && when_idle !== "queue") {
     hookSend({ method: "pi_dock.task_ack", params: { pane_id: paneId, task, seq: fireSeq, state: "skipped" } });
     return;
   }
+  // pi-bot 挂的空闲判断：上次 tidy/look 之后没有用户消息就不叫醒模型。
+  try {
+    const skip = globalThis.__piBotMaintShouldSkip;
+    if (typeof skip === "function" && await skip(task)) {
+      hookSend({ method: "pi_dock.task_ack", params: { pane_id: paneId, task, seq: fireSeq, state: "skipped" } });
+      return;
+    }
+  } catch {}
   // 先记 pending 再 ack：sendMessage 抛错时回撤，done 归属按 (task, seq) 对账。
   pending.set(`${task}|${fireSeq}`, { task, seq: fireSeq });
   try {
